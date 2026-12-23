@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "localsend": {
+    "repository": "https://github.com/localsend/localsend",
+    "revision": "c9c3e3fc01fbf96a835838b067a30f51787344bc",
+    "observed": "2026-12-21",
+    "checkout": "third_party/localsend",
+    "coreCratePath": "third_party/localsend/packages/core",
+    "protocolTarget": "2.2",
+    "license": "Apache-2.0",
+    "cargoFeatures": ["discovery"]
+  },
+  "quickshell": {
+    "target": "0.3.2"
+  }
+}

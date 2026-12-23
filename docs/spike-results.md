@@ -1,0 +1,230 @@
+# HyprLink technical spike results (Section 13)
+
+Date: 2026-12-23
+Architecture: `docs/architecture/HyprLink-Architecture-v3.6.md` (frozen; this record does evidence only).
+Environment: Arch Linux (container), user `wes`, Hyprland 0.57.2 (Lua config), Quickshell 0.3.2, Rust 1.100.1, Bun 1.4.5.
+
+Machine/software versions:
+
+| Tool | Version |
+|---|---|
+| cargo | 1.100.1 (3acc79c0c 2026-11-05) |
+| rustc | 1.100.1 (20ddd0171 2026-11-25) |
+| rustfmt | 1.11.0 |
+| clippy | 0.1.100 |
+| Bun | 1.4.5+a7733435c (installed with user approval via `bun` package during this session) |
+| Node | v26.15.1 |
+| npm | 12.2.3 |
+| quickshell | Quickshell 0.3.2 (revision 9b0f339b19057f4731bf3b48293307d7ef241671) |
+| Hyprland | 0.57.2 (commit 11cbc6c577b84ffb1edf4df3fc5b6128c3ae6947) |
+| git | 2.56.1 |
+| openssl | 4.1.1 |
+| python3 | 3.14.10 |
+| systemd | 262 (262.2-1-arch) |
+
+Upstream pin check: `git rev-parse HEAD` in the LocalSend checkout = `c9c3e3fc01fbf96a835838b067a30f51787344bc`, matching the architecture pin.
+
+---
+
+## Spike 1 — LocalSend core and transport (pinned crate, event APIs, TLS identity, transport)
+
+Status: **PASS** (build + API inspection). Runtime transport tests pending (no second device).
+
+Commands (all executed):
+
+```sh
+git clone --quiet https://github.com/localsend/localsend /tmp/opencode/localsend-upstream
+cd /tmp/opencode/localsend-upstream && git checkout -q c9c3e3fc01fbf96a835838b067a30f51787344bc
+git rev-parse HEAD   # c9c3e3fc01fbf96a835838b067a30f51787344bc
+```
+
+Core manifest inspection (`packages/core/Cargo.toml`): `default = []`; `discovery = ["http", "multicast"]`; `full = ["crypto","discovery","http","multicast","webrtc"]`; `http = ["crypto", ...]`; `multicast = ["if-addrs","socket2","tokio-util"]`.
+
+Feature-graph build probe: a throwaway crate with
+`localsend = { path = "../../third_party/localsend/packages/core", default-features = false, features = ["discovery"] }`
+then `cargo build` in `spikes/core-feature-probe`. Observed:
+
+```
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 29.44s
+```
+
+(Re-run later against the checked-out submodule path: `Finished ... in 4.62s`, same pinned revision.)
+
+15 upstream warnings were printed (dead-code/unused-item warnings in upstream modules); the crate compiled.
+
+API inspection at the pinned revision (`/tmp/opencode/localsend-upstream/packages/core/src`):
+
+- `ServerEventV2` variants and fields (src/http/server/v2.rs:31-145): `Register { ip, info }`, `PrepareUpload { session_id, ip, info, files, decision_tx }`, `FileUpload { session_id, file_id, file, target_tx }`, `SessionEnd { session_id, reason }`, `PrepareUploadAborted { session_id }`, `CancelReceived { ip, session_id }`, `ListenerFailed { error }`.
+- `PrepareUploadDecisionV2 { Accept(HashSet<String>), Decline }`; `SessionEndReasonV2 { Finished, Cancelled }`.
+- `FileUploadTarget` (src/http/server/common/save.rs:19-76): `Stream { binary_tx: mpsc::Sender<Bytes>, result_rx: oneshot::Receiver<Result<(), String>> }`, `Path { path, result_tx, progress_tx }`, `Fd` (android only).
+- `start_with_port(port, tls_config: Option<TlsConfig>, info: ClientInfo, internal_config: Option<InternalConfig>, v2_config: Option<ServerConfigV2>, web_config: WebConfig, stop_rx: oneshot::Receiver<()>) -> anyhow::Result<ServerHandle>` (src/http/server/mod.rs:217-225). `ServerConfigV2` has `pin: Option<String>`, `verify_checksums: bool`, `event_tx: mpsc::Sender<ServerEventV2>`; the architecture's "takes a ServerConfigV2 with a pin field" is only true in the sense that the v2 config is a parameter and it has a `pin` field.
+- `FileContent` (src/model/transfer.rs): `Stream(mpsc::Receiver<Bytes>)`, `Path(PathBuf)`, `Fd(RawFd)` (android only). `Stream` items are `Bytes` (no error channel); `Path` spawns a reader task and yields a final `Err(std::io::Error)` on open/read failure (see also the `unopenable_path_fails_the_stream` test in transfer.rs).
+- Discovery API: `pub async fn start(config: DiscoveryConfig, stop_rx: oneshot::Receiver<()>) -> DiscoveryHandle`; `DiscoveryHandle::{announce, discover(host, port, protocol), discover_known_http_channels, discover_staged, scan_subnet, observe_inbound(device: DiscoveredDevice), report_outbound(fingerprint, channel, result), devices, unconfirmed_devices, device_by_fingerprint, wait_stopped, set_answer_announcements, multicast_error}`.
+- `DiscoveryConfig { group, group_v6, port, interface_filter, device, identity, timeout, event_tx }`; `DiscoveryEvent::{Discovered, Updated, Unreachable, MulticastFailed}`.
+- Multicast defaults (src/multicast/mod.rs:28,35-36): IPv4 group `224.0.0.167`, IPv6 group `ff12::fd3a:e420`.
+- Identity: CLI `cli/src/storage/identity.rs` `Identity::load_or_generate(dir, alias, port)` persists cert+key in `identity.pem` (mode 0600) and derives the fingerprint from the certificate; the CLI reference is a binary crate, not a library API.
+- TLS: `localsend::http::server::TlsConfig` exists; with `WebConfig::default()` client certificates are mandatory under TLS.
+
+Blockers: none for build. Runtime LocalSend interoperability (a real or local test peer) was not exercised in this environment and is not claimed.
+
+Architecture precision notes (informational; the frozen architecture was not edited):
+- The architecture's §4.5 claim that `FileContent::Stream` wraps every chunk as success is accurate only for `Stream`; `Path` does propagate read errors.
+- The architecture's description of `start_with_port` understates the real signature (seven arguments including `tls_config`, `info`, `internal_config`, `web_config`, `stop_rx`).
+- The architecture's "decline or defer" for the single upload-session slot is not implementable as stated: the core claims the slot before emitting `PrepareUpload` and returns HTTP 409 to excess senders.
+
+## Spike 2 — Receive lifecycle, approval, safe file writes, cancellation
+
+Status: **PASS (static/reference)**; runtime receive test pending.
+
+Commands (inspection only; no system state changed):
+
+```sh
+sed -n 1,360p /tmp/opencode/localsend-upstream/cli/src/app/receive.rs
+sed -n 1,160p /tmp/opencode/localsend-upstream/cli/src/app/mod.rs
+sed -n 1,160p /tmp/opencode/localsend-upstream/cli/src/util.rs
+```
+
+Observed reference behaviour of the CLI orchestration (the only reusable headless reference; it is a binary crate and must not be depended on as a library API):
+
+- On `ServerEventV2::PrepareUpload`: `verified = self.web.is_none() && sender_fingerprint.is_some()`; unverified senders are prompted Y/N (N declines, P = accept-and-pair). The decision channel is answered with `PrepareUploadDecisionV2::Accept(ids)` or `Decline`.
+- On `ServerEventV2::FileUpload`: the application creates a unique file with `File::create_new` (collision-safe, no overwrite) and answers with `FileUploadTarget::Path { path, result_tx, progress_tx }`; per-file results and the checksum are awaited before the session is finished.
+- `SessionEnd` records the reason; `PrepareUploadAborted` drops the approval card; `CancelReceived` requires an IP check against the send session target before cancelling.
+- A failed or short read aborts the upload: `FileContent::Path` read errors fail the request body (see spike 1). A short stream (fewer bytes than declared) must be treated by the engine as a failure, never as success.
+
+Blockers: runtime receive against a local test peer was not performed (no second LocalSend device in this environment). No design-invalidating result.
+
+## Spike 3 — Multicast discovery and manual IP fallback
+
+Status: **BLOCKED (multicast unavailable in this environment)** for live multicast; manual fallback API verified statically.
+
+Evidence:
+
+- Multicast socket option probe: Python UDP socket attempts to set multicast options returned `Protocol not available` (`Errno 92`) for the probed groups; no live multicast test is possible here.
+- API verification: `DiscoveryHandle::discover(host: &str, port: u16, protocol: ProtocolType) -> Result<Option<StatefulDevice>, ClientError>` exists at the pinned revision (discovery/mod.rs:297-305), so manual address probing does not depend on multicast.
+- Default groups from source: `224.0.0.167` (IPv4), `ff12::fd3a:e420` (IPv6); default port 53317.
+- No firewall changes were made (none requested or allowed).
+
+Blockers: live multicast PASS requires a normal LAN host; manual IP/port outbound connection still needs a real test peer.
+
+## Spike 4 — Hyprland IPC, workspace switching and event subscriptions
+
+Status: **PASS (read-only IPC)**; workspace switching / event subscription not exercised (would change live session state; not requested).
+
+Observed:
+
+- `hyprctl version` → Hyprland 0.57.2 (commit 11cbc6c577b84ffb1edf4df3fc5b6128c3ae6947).
+- `hyprctl workspaces`, `hyprctl monitors`, `hyprctl activewindow` returned live state (workspaces 1 and 2, monitor eDP-1, active window `OC | HyprLink Phase 0 foundation`).
+- Config mode: the installed configuration is Lua (`~/.config/hypr/hyprland.lua`, `~/.config/hypr/hyprland/*.lua`). The architecture's Lua-mode dispatch rule (`hyprctl dispatch` arguments are evaluated as Lua; never interpolate free text) applies. `hyprctl getoption <name>` returned `no such option` for the names tried in this build, so it was not used as a detection mechanism.
+- Hyprland IPC sockets exist under `/run/user/1000/hypr/<instance>/` (`.socket.sock`, `.socket2.sock`); a probe connected to `.socket2.sock` but received no event data during the idle probe window.
+- `hyprctl dispatch` was not executed because it changes session state.
+
+Blockers: workspace switch / focus / live event subscription require explicit approval to change session state; deferred to manual/user-run.
+
+## Spike 5 — Quickshell 0.3.2 Unix socket and parser integration
+
+Status: **PASS (empirical, isolated config)**
+
+Commands:
+
+```sh
+mkdir -p spikes/quickshell-socket-probe
+# shell.qml:
+#   import QtQuick, Quickshell, Quickshell.Io
+#   SocketServer { active: true; path: "/tmp/opencode/qsprobe/sock.sock";
+#     handler: Socket { parser: SplitParser { splitMarker: "\n"; onRead: function(d){ console.log("GOTFRAME:" + d) } } } }
+timeout 25 env WAYLAND_DISPLAY=wayland-1 XDG_RUNTIME_DIR=/run/user/1000 quickshell --path spikes/quickshell-socket-probe
+# python3 client connects to /tmp/opencode/qsprobe/sock.sock and sends b'{"v":1,"id":"a"}\n{"v":1,"id":"b"}\n
+```
+
+Observed (quickshell 0.3.2, revision 9b0f339b19057f4731bf3b48293307d7ef241671):
+
+- `SocketServer` created the socket file; a client connection produced handler connection (`conn changed connected=true`).
+- Two newline-delimited frames sent in one write were delivered as two complete frames: `GOTFRAME:{"v":1,"id":"a"}`, `GOTFRAME:{"v":1,"id":"b"}` — the `SplitParser { splitMarker: "\n" }` split/reassembled frames correctly (a socket read does not equal one frame).
+- On client disconnect the handler reported `connected=false`; a `QLocalSocket::PeerClosedError` warning appeared in Quickshell logs (cosmetic; the handler is destroyed and a new client gets a new handler instance).
+- API facts (docs + source): `Socket` is a *client* (connects out to `path`); `SocketServer` listens; `DataStream.parser` must be set or no data is read; `DataStreamParser.read(data)` signal; `SplitParser.splitMarker` defaults to `"\n"`; Quickshell does not chmod socket files (mode follows umask), so a 0700 parent directory is the permission baseline.
+
+Blockers: none for the framing requirement. The architecture's `Socket` + `SplitParser { splitMarker: "\n" }` statement matches the client API; the daemon side uses `SocketServer`.
+
+## Spike 6 — Screenshot and clipboard quick-share using synthetic files
+
+Status: **PASS (tool-level)**; synthetic-file lifecycle checks belong to the Phase 2 implementation.
+
+Commands/evidence:
+
+```sh
+wl-copy "hello"; wl-paste          # round-trip: "hello"
+grim /tmp/opencode/shot-test.png   # captured 131966-byte PNG
+ls -la /tmp/opencode/shot-test.png
+command -v grim wl-copy wl-paste cliphist
+```
+
+Observed: `wl-copy`/`wl-paste` round-trip works; `grim` captured a PNG; `cliphist` is present. No HyprLink code created or managed synthetic files yet (Phase 2 feature).
+
+Blockers: allowed-root validation, recent-file listing, clipboard-to-temporary-file conversion, expiry and cleanup need the Phase 2 implementation; no design-invalidating finding.
+
+## Spike 7 — Available input tools and preview capabilities
+
+Status: **BLOCKED — approval required** for input-tool tests.
+
+Detected tools/state:
+
+- `ydotool` and `ydotoold` present; `ydotool key` failed: `failed to connect socket /run/user/1000/.ydotool_socket: No such file or directory` (ydotoold not running).
+- `wtype` not installed.
+- `/dev/input/event*` are `crw-rw---- root:input`; the current user is not in the `input` group.
+- `/dev/uinput` exists (`crw-rw---- root:input`); the current user is not in the `input` group.
+- `grim`, `wl-copy`, `wl-paste`, `cliphist`, `nmcli`, `bluetoothctl`, `xdg-user-dir`, `dbus-update-activation-environment`, `systemd-analyze` are installed; `wtype` is absent.
+
+No input tool was exercised: that would require uinput/udev/group permission changes or package installation, which require separate approval.
+
+## Spike 8 — HTTPS development CA requirements
+
+Status: **BLOCKED — approval required** (CA generation / trust-store change not performed).
+
+Observed:
+
+- Tooling present: `openssl` 4.1.1.
+- Requirements (static, from architecture §8.1 and §11): a separate development CA for the phone HTTPS API, distinct from the LocalSend device certificate; CA private key mode 0600; the phone must trust the CA manually (never installed on the phone by the coding agent); constrain the CA to HyprLink hostnames if the tooling supports it; include a stable `<hostname>.local` name and DHCP-reserved IP in SANs.
+- The LocalSend identity certificate is separate (`~/.local/state/hyprlink/localsend/identity.pem`, mode 0600) and is produced by the pinned core/CLI identity code, not by the HyprLink CA workflow.
+- No certificate or trust store was created or modified.
+
+## Spike 9 — systemd service lifecycle and environment separation (static validation)
+
+Status: **PASS (static only)**; no unit was installed, enabled or started.
+
+Commands (draft units under `/tmp/opencode/systemd-probe`, not installed):
+
+```sh
+# hyprlink-engine.service: network process; no WAYLAND_DISPLAY / HYPRLAND_INSTANCE_SIGNATURE
+# hyprlinkd.service: After=graphical-session.target; Wants=hyprlink-engine.service
+systemd-analyze verify ./hyprlink-engine.service ./hyprlinkd.service
+```
+
+Observed output (systemd 262):
+
+```
+hyprlink-engine.service: Command /home/wes/.local/share/hyprlink/bin/hyprlink-ls-engine is not executable: No such file or directory
+hyprlinkd.service: Command /home/wes/.local/share/hyprlink/bin/hyprlinkd is not executable: No such file or directory
+verify rc=1
+```
+
+i.e. the unit syntax parsed and the only reported problems are the not-yet-existing executables. A minimal control unit (`ExecStart=/bin/true`) verified with rc=0.
+
+Blockers: none for static validation. Installing/enabling the units requires separate approval.
+
+---
+
+## Summary table
+
+| # | Area | Status |
+|---|---|---|
+| 1 | LocalSend core pin + APIs | PASS (build) / runtime pending |
+| 2 | Receive lifecycle (reference) | PASS (static) / runtime pending |
+| 3 | Multicast + manual fallback | BLOCKED (no multicast in env) / API verified |
+| 4 | Hyprland IPC | PASS (read-only) / switch/events pending |
+| 5 | Quickshell socket + SplitParser | PASS (empirical) |
+| 6 | Screenshot/clipboard tools | PASS (tools) / lifecycle pending |
+| 7 | Input tools | BLOCKED — approval required |
+| 8 | HTTPS dev CA | BLOCKED — approval required |
+| 9 | systemd unit static validation | PASS (static) |
+
+No physical-phone validation was performed. Mock/local harnesses are not claimed to prove real phone interoperability.

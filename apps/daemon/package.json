@@ -1,0 +1,10 @@
+{
+  "name": "@hyprlink/daemon",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@hyprlink/protocol": "workspace:*",
+    "zod": "^4.0.0"
+  }
+}

@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = ["native/localsend-engine"]
+# The pinned upstream checkout is a path dependency, not a HyprLink member:
+# it must never be reformatted or linted as our code.
+exclude = ["third_party/localsend/packages/core"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+anyhow = "1"
+libc = "0.2"
+localsend = { path = "third_party/localsend/packages/core", default-features = false, features = ["discovery"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "signal", "sync"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

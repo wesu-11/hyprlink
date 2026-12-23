@@ -1,0 +1,13 @@
+.env
+.env.*
+!.env.example
+node_modules/
+target/
+dist/
+coverage/
+*.log
+
+# Runtime artifacts created by local runs
+.bun/
+*.tsbuildinfo
+.hyprlink/

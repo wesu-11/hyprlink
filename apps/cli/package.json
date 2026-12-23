@@ -1,0 +1,12 @@
+{
+  "name": "@hyprlink/cli",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "hyprlinkctl": "./src/main.ts"
+  },
+  "dependencies": {
+    "@hyprlink/protocol": "workspace:*"
+  }
+}

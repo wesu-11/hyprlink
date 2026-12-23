@@ -1,0 +1,9 @@
+[package]
+name = "core-feature-probe"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+localsend = { path = "../../third_party/localsend/packages/core", default-features = false, features = ["discovery"] }
+
+[workspace]

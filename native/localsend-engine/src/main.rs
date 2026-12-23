@@ -2,6 +2,7 @@ use anyhow::Result;
 use hyprlink_ls_engine::config::EngineConfig;
 use hyprlink_ls_engine::engine::Engine;
 use hyprlink_ls_engine::logging;
+use hyprlink_ls_engine::mode::ApprovalMode;
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -12,7 +13,9 @@ async fn main() -> Result<()> {
         version = env!("CARGO_PKG_VERSION"),
         "starting HyprLink LocalSend engine"
     );
-    Engine::new(config).run(shutdown_signal()).await
+    Engine::new(config, ApprovalMode::Service)
+        .run(shutdown_signal())
+        .await
 }
 
 async fn shutdown_signal() {

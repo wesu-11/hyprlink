@@ -1,13 +1,37 @@
 use std::collections::VecDeque;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use hyprlink_ls_engine::config::EngineConfig;
+use hyprlink_ls_engine::config::{EngineConfig, LocalSendSettings};
 use hyprlink_ls_engine::engine::Engine;
 use hyprlink_ls_engine::ipc::{Envelope, LineFramer, Request, MAX_FRAME_BYTES, PROTOCOL_VERSION};
+use hyprlink_ls_engine::mode::ApprovalMode;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixStream;
+
+fn test_config(socket_path: PathBuf, base: &Path) -> EngineConfig {
+    EngineConfig::from_values_with(
+        base,
+        Some(socket_path.display().to_string()),
+        Some("warn".to_string()),
+        LocalSendSettings {
+            alias: "HyprLink · test".to_string(),
+            port: 0,
+            multicast_port: 0,
+            state_dir: base.join("localsend-state"),
+            receive_dir: base.join("receive"),
+            offer_timeout: Duration::from_secs(5),
+            device_expiry: Duration::from_secs(60),
+            max_file_bytes: 1024 * 1024,
+            max_request_bytes: 4 * 1024 * 1024,
+            max_files_per_request: 10,
+            min_free_bytes: 0,
+            auto_accept_paired: false,
+        },
+    )
+    .expect("config")
+}
 
 struct FrameReader {
     framer: LineFramer,
@@ -57,13 +81,10 @@ async fn send(stream: &mut UnixStream, frame: &str) {
 async fn ipc_handshake_status_errors_and_shutdown() {
     let directory = tempfile::tempdir().expect("temp dir");
     let socket_path = directory.path().join("hyprlink").join("localsend.sock");
-    let config = EngineConfig {
-        socket_path: socket_path.clone(),
-        log_level: "warn".to_string(),
-    };
+    let config = test_config(socket_path.clone(), directory.path());
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let engine = tokio::spawn(async move {
-        Engine::new(config)
+        Engine::new(config, ApprovalMode::Service)
             .run(async move {
                 let _ = shutdown_rx.await;
             })
@@ -99,6 +120,18 @@ async fn ipc_handshake_status_errors_and_shutdown() {
                 .is_some_and(|version| !version.is_empty()));
         }
         other => panic!("expected hello event, got {other:?}"),
+    }
+
+    // Before live events, a snapshot lets a reconnecting client recover.
+    match Envelope::parse(&reader.next(&mut stream).await).expect("snapshot frame") {
+        Envelope::Event(event) => {
+            assert_eq!(event.event, "localsend.snapshot");
+            assert!(event.data["devices"].is_array());
+            assert!(event.data["incoming"].is_array());
+            assert!(event.data["transfers"].is_array());
+            assert_eq!(event.data["status"]["listener"]["state"], "listening");
+        }
+        other => panic!("expected snapshot event, got {other:?}"),
     }
 
     // engine.status reports real, validated values including the linked core protocol.
@@ -185,13 +218,10 @@ async fn does_not_tighten_an_existing_socket_directory() {
     std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o755))
         .expect("set mode");
     let socket_path = directory.path().join("engine.sock");
-    let config = EngineConfig {
-        socket_path: socket_path.clone(),
-        log_level: "warn".to_string(),
-    };
+    let config = test_config(socket_path.clone(), directory.path());
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let engine = tokio::spawn(async move {
-        Engine::new(config)
+        Engine::new(config, ApprovalMode::Service)
             .run(async move {
                 let _ = shutdown_rx.await;
             })
@@ -207,4 +237,32 @@ async fn does_not_tighten_an_existing_socket_directory() {
     assert_eq!(mode, 0o755, "an existing directory must not be chmodded");
     shutdown_tx.send(()).expect("request shutdown");
     engine.await.expect("engine task");
+}
+
+#[tokio::test]
+async fn refuses_to_share_a_live_socket() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let socket_path = directory.path().join("hyprlink").join("localsend.sock");
+    let first = Engine::new(
+        test_config(socket_path.clone(), directory.path()),
+        ApprovalMode::Service,
+    )
+    .start()
+    .await
+    .expect("first engine");
+
+    let second = Engine::new(
+        test_config(socket_path.clone(), directory.path()),
+        ApprovalMode::Service,
+    )
+    .start()
+    .await;
+    let error = match second {
+        Ok(_) => panic!("a second engine must not steal the socket"),
+        Err(error) => format!("{error:#}"),
+    };
+    assert!(error.contains("already listening"), "{error}");
+
+    first.shutdown().await.expect("shutdown");
+    assert!(!socket_path.exists());
 }

@@ -16,6 +16,7 @@ import {
   type EngineHealth,
   type Envelope,
   type LocalSendStateSnapshot,
+  type PairingOverview,
 } from "@hyprlink/protocol";
 import { DaemonIpcServer, type DaemonIpcHandlers } from "./daemon-server.ts";
 import { RequestError } from "./errors.ts";
@@ -58,6 +59,18 @@ function snapshotFor(socketPath: string): LocalSendStateSnapshot {
 }
 
 function makeHandlers(socketPath: string): DaemonIpcHandlers {
+  const overview: PairingOverview = {
+    enabled: false,
+    challenge: null,
+    claims: [],
+    devices: [],
+    addresses: [],
+    port: 4443,
+    caFingerprintSha256: null,
+    serverFingerprintSha256: null,
+    caCertificatePath: null,
+    lastError: null,
+  };
   const status = (): DaemonStatusResult => ({
     daemonVersion: "0.1.0",
     protocolVersion: PROTOCOL_VERSION,
@@ -148,6 +161,55 @@ function makeHandlers(socketPath: string): DaemonIpcHandlers {
           localShortcutsEnabled: true,
         },
         localsend: { receiveDir: "/tmp/receive", autoAcceptPaired: false, offerTimeoutSecs: 60 },
+      }),
+    },
+    hyprland: {
+      getSnapshot: () => ({
+        revision: 0,
+        health: {
+          state: "disconnected",
+          socketDir: null,
+          compositorVersion: null,
+          lastError: null,
+          lastConnectedAt: null,
+          reconnectAttempt: 0,
+        },
+        activeWorkspaceId: null,
+        activeWorkspaceName: null,
+        focusedWindowAddress: null,
+        workspaces: [],
+        windows: [],
+        monitors: [],
+        updatedAtEpochMs: 0,
+      }),
+      action: async (request) => ({ action: request.action, dispatched: true }),
+    },
+    phone: {
+      getStatus: () => overview,
+      setEnabled: () => overview,
+      getTlsInfo: () => null,
+      startPairing: () => {
+        throw new RequestError("PHONE_API_DISABLED", "the test server is disabled");
+      },
+      cancelPairing: () => overview,
+      approve: (claimId) => ({
+        deviceId: "dev_0000000000000001",
+        name: `Phone ${claimId}`,
+        model: null,
+        createdAtEpochMs: 0,
+        lastSeenEpochMs: null,
+        permissions: ["state.read"],
+      }),
+      reject: () => overview,
+      listDevices: () => ({ devices: [] }),
+      revokeDevice: () => ({ revoked: true }),
+      setPermissions: (deviceId, permissions) => ({
+        deviceId,
+        name: "Phone",
+        model: null,
+        createdAtEpochMs: 0,
+        lastSeenEpochMs: null,
+        permissions,
       }),
     },
   };

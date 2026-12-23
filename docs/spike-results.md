@@ -202,14 +202,117 @@ systemd-analyze verify ./hyprlink-engine.service ./hyprlinkd.service
 Observed output (systemd 262):
 
 ```
-hyprlink-engine.service: Command /home/wes/.local/share/hyprlink/bin/hyprlink-ls-engine is not executable: No such file or directory
-hyprlinkd.service: Command /home/wes/.local/share/hyprlink/bin/hyprlinkd is not executable: No such file or directory
+hyprlink-engine.service: Command /home/<user>/.local/share/hyprlink/bin/hyprlink-ls-engine is not executable: No such file or directory
+hyprlinkd.service: Command /home/<user>/.local/share/hyprlink/bin/hyprlinkd is not executable: No such file or directory
 verify rc=1
 ```
 
 i.e. the unit syntax parsed and the only reported problems are the not-yet-existing executables. A minimal control unit (`ExecStart=/bin/true`) verified with rc=0.
 
 Blockers: none for static validation. Installing/enabling the units requires separate approval.
+
+---
+
+## Phase 3 evidence (implementation, 2026-12-24)
+
+Frozen architecture v3.6, Phase 3. Only what was actually run is recorded;
+phone checks remain user-run.
+
+### Hyprland IPC and desktop state (read-only against the live session)
+
+Status: **PASS (read-only + approved live dispatch)**.
+
+Commands:
+
+```sh
+# Daemon with temporary data/config/cache/state but the live session environment:
+env HOME=/tmp/... XDG_CONFIG_HOME=/tmp/... XDG_DATA_HOME=/tmp/... \
+    XDG_CACHE_HOME=/tmp/... XDG_STATE_HOME=/tmp/... \
+    bun apps/daemon/src/main.ts --socket /tmp/.../daemon.sock \
+      --engine-socket /tmp/.../localsend.sock --log-level info
+# Client: hyprland.getSnapshot over the daemon Unix socket
+```
+
+Observed: `health.state = connected`, compositor `0.57.2`, active workspace
+`2`, focused window address present, 3 workspaces, 3 windows, monitor
+`eDP-1` (1920x1200). Event subscription succeeded on `.socket2.sock` and a
+second subscriber received events while the user's daemon was running.
+
+Live dispatch (2026-12-24, explicit user approval, production
+`HyprlandActionService` with actions forced on for one-off scripts, every
+change restored):
+
+| Action | Exact Lua dispatch | Result |
+|---|---|---|
+| workspace.focus | `hl.dsp.focus({ workspace = 1 })` (+ back to 2) | PASS (2→1→2) |
+| window.focus | `hl.dsp.focus({ window = "address:<test>" })` | PASS |
+| window.toggleFloating | `hl.dsp.window.float({ action = "toggle", window = "address:<test>" })` | PASS (false→true→false) |
+| window.toggleFullscreen | `hl.dsp.window.fullscreen({ mode = "fullscreen", window = "address:<test>" })` | PASS (0→2→0) |
+| window.moveToWorkspace | focus + `hl.dsp.window.move({ workspace = 1 })` (+ back) | PASS (ws 2→1→2) |
+| window.close | `hl.dsp.window.close({ window = "address:<test>" })` | PASS on a foot window; kitty ignored the close request |
+
+A targeted probe with two disposable windows (focus B, target A) confirmed the
+`window` argument is honoured by float/fullscreen/close even when another
+window is focused.
+
+Live REST/WebSocket path (temporary daemon on `127.0.0.1`, temp data dirs,
+real Hyprland): **8/8 PASS** — HTTPS pairing, WebSocket snapshot, action with
+grant (HTTP 200 and real dispatch), `state.delta` received on the phone socket,
+action after permission revocation (403 `PERMISSION_DENIED`, no dispatch),
+device revocation (`session.revoked`).
+
+Bugs found and fixed by this validation:
+- `hl.window.move` accepts no `window` argument; a targeted move is now a fixed
+  focus (verified against `j/activewindow`) then move sequence.
+- The event socket sends bare hex addresses (`5575db8df460`), not
+  `0x5575db8df460`; event handlers now normalize both forms.
+- A settings save rebuilt the configuration from only `share`/`localsend`,
+  silently resetting `[phone]` and `[hyprland]`; unrelated sections are now
+  preserved.
+
+Not verified: the actual phone UI buttons (user-run), and dispatch templates on
+other Hyprland versions.
+
+### HTTPS development CA
+
+Status: **PASS (temporary directories only)**; phone trust **USER TEST PENDING**.
+
+The CA/server certificate generation, SAN coverage and rotation were exercised
+by tests in `/tmp` directories only. No host trust store, phone, or live
+service was touched. Android trust installation and real-phone pairing remain
+in the user-run checklist.
+
+### Quickshell pairing UI
+
+Status: **PASS (load)**.
+
+```sh
+timeout 12 quickshell --path quickshell
+```
+
+Observed: `Configuration Loaded`, no QML errors; only the expected
+`QLocalSocket::ServerNotFoundError` warnings while no daemon was running.
+Rendering the QR canvas with a live challenge was not exercised at runtime.
+
+### Pairing, REST API and WebSocket
+
+Status: **PASS (automated, real TLS on loopback)**.
+
+Covered by `bun test`: single-use challenges and tickets, token hashing and
+persistence, rejection/expiry/reuse, rate limits, Host/Origin checks, body
+limits, permission enforcement, snapshot + delta ordering, revocation closing
+live sockets, restart persistence, and the full
+pairing → approval → cookie → snapshot → WebSocket → Hyprland delta → action →
+revocation chain. Tests bind `127.0.0.1` only; no LAN listener was started.
+
+Final automated results for this phase: `bun test` = 234 passed, 0 failed
+(38 files); `bun check` = no type errors (111 files); `cargo test --workspace` =
+97 passed, 0 failed (Rust side unchanged); `cargo fmt` and `cargo clippy -D
+warnings` clean (upstream LocalSend warnings only).
+
+Real Android phone HTTPS pairing, QR scanning and browser background/resume
+behaviour: **USER TEST PENDING** (see the Phase 3 phone checklist in the
+architecture, Section 13).
 
 ---
 
@@ -220,11 +323,11 @@ Blockers: none for static validation. Installing/enabling the units requires sep
 | 1 | LocalSend core pin + APIs | PASS (build) / runtime pending |
 | 2 | Receive lifecycle (reference) | PASS (static) / runtime pending |
 | 3 | Multicast + manual fallback | BLOCKED (no multicast in env) / API verified |
-| 4 | Hyprland IPC | PASS (read-only) / switch/events pending |
+| 4 | Hyprland IPC | PASS (read-only) / dispatch pending approval |
 | 5 | Quickshell socket + SplitParser | PASS (empirical) |
 | 6 | Screenshot/clipboard tools | PASS (tools) / lifecycle pending |
 | 7 | Input tools | BLOCKED — approval required |
-| 8 | HTTPS dev CA | BLOCKED — approval required |
+| 8 | HTTPS dev CA | PASS in temp dirs / phone trust user-run |
 | 9 | systemd unit static validation | PASS (static) |
 
 No physical-phone validation was performed. Mock/local harnesses are not claimed to prove real phone interoperability.

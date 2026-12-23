@@ -32,6 +32,21 @@ describe("settings projection", () => {
     expect(next.localsend.offer_timeout_seconds).toBe(60);
   });
 
+  test("an update never resets unrelated sections", () => {
+    const config = DaemonConfigSchema.parse({
+      phone: { enabled: true, port: 8443 },
+      hyprland: { actions_enabled: true, dispatch_mode: "lua" },
+    });
+    const next = applySettingsUpdate(config, {
+      localsend: { autoAcceptPaired: true },
+    });
+    expect(next.phone.enabled).toBe(true);
+    expect(next.phone.port).toBe(8443);
+    expect(next.hyprland.actions_enabled).toBe(true);
+    expect(next.hyprland.dispatch_mode).toBe("lua");
+    expect(next.localsend.auto_accept_paired).toBe(true);
+  });
+
   test("the default peer is only set through the dedicated path", () => {
     const config = DaemonConfigSchema.parse({});
     const next = setDefaultPeerInConfig(config, "b".repeat(64));

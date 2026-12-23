@@ -28,6 +28,9 @@ Scope {
     property var transfers: []
     property var paired: []
     property var settings: null
+    property var hyprland: null
+    property var pairing: null
+    property var tlsInfo: null
     property string lastError: ""
     property var pending: ({})
     property int requestCounter: 0
@@ -163,6 +166,24 @@ Scope {
             let next = upsert(transfers, data, "transferId");
             next.sort(function(left, right) { return right.startedEpochMs - left.startedEpochMs; });
             transfers = next.slice(0, 100);
+        } else if (name === "pairing.overview") {
+            pairing = data;
+        } else if (name === "phone.device.paired" || name === "phone.device.revoked") {
+            refreshPhone();
+        } else if (name === "hyprland.snapshot") {
+            hyprland = data;
+        } else if (name === "hyprland.delta" && hyprland) {
+            const next = Object.assign({}, hyprland);
+            if (data.type === "activeWorkspace") {
+                next.activeWorkspaceId = data.workspaceId;
+                next.activeWorkspaceName = data.workspaceName;
+            } else if (data.type === "focusedWindow") {
+                next.focusedWindowAddress = data.address;
+            } else if (data.type === "invalidated") {
+                next.health = Object.assign({}, next.health, { lastError: data.reason });
+            }
+            next.revision = data.revision;
+            hyprland = next;
         }
         daemonEvent(name, data);
     }
@@ -189,6 +210,74 @@ Scope {
             lastError = String(error);
         });
         refreshPaired();
+        refreshPhone();
+    }
+
+    function refreshPhone() {
+        const phone = request("phone.getStatus").then(function(result) {
+            pairing = result;
+        }).catch(function(error) {
+            lastError = String(error);
+        });
+        const desktop = request("hyprland.getSnapshot").then(function(result) {
+            hyprland = result;
+        }).catch(function(error) {
+            lastError = String(error);
+        });
+        const tls = request("phone.getTlsInfo").then(function(result) {
+            tlsInfo = result;
+        }).catch(function(error) {
+            lastError = String(error);
+        });
+        return Promise.all([phone, desktop, tls]);
+    }
+
+    function phoneSetEnabled(enabled) {
+        return request("phone.setEnabled", { enabled: enabled }).then(function(result) {
+            pairing = result;
+            return result;
+        });
+    }
+
+    function startPairing() {
+        return request("pairing.start", {}).then(function(result) {
+            return refreshPhone().then(function() { return result; });
+        });
+    }
+
+    function cancelPairing() {
+        return request("pairing.cancel", {}).then(function(result) {
+            pairing = result;
+            return result;
+        });
+    }
+
+    function approveClaim(claimId) {
+        return request("pairing.approve", { claimId: claimId }).then(function(result) {
+            return refreshPhone().then(function() { return result; });
+        });
+    }
+
+    function rejectClaim(claimId) {
+        return request("pairing.reject", { claimId: claimId }).then(function(result) {
+            pairing = result;
+            return result;
+        });
+    }
+
+    function revokePhone(deviceId) {
+        return request("devices.revokePhone", { deviceId: deviceId }).then(function(result) {
+            return refreshPhone().then(function() { return result; });
+        });
+    }
+
+    function setPhonePermissions(deviceId, permissions) {
+        return request("devices.setPermissions", {
+            deviceId: deviceId,
+            permissions: permissions
+        }).then(function(result) {
+            return refreshPhone().then(function() { return result; });
+        });
     }
 
     function refreshPaired() {

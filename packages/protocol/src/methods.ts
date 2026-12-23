@@ -26,6 +26,19 @@ export const DaemonMethods = {
   LocalSendQuickShareRecent: "localsend.quickShareRecent",
   SettingsGet: "settings.get",
   SettingsUpdate: "settings.update",
+  HyprlandGetSnapshot: "hyprland.getSnapshot",
+  HyprlandAction: "hyprland.action",
+  PhoneGetStatus: "phone.getStatus",
+  PhoneSetEnabled: "phone.setEnabled",
+  PhoneGetTlsInfo: "phone.getTlsInfo",
+  PairingStart: "pairing.start",
+  PairingCancel: "pairing.cancel",
+  PairingList: "pairing.list",
+  PairingApprove: "pairing.approve",
+  PairingReject: "pairing.reject",
+  DevicesListPhones: "devices.listPhones",
+  DevicesRevokePhone: "devices.revokePhone",
+  DevicesSetPermissions: "devices.setPermissions",
 } as const;
 
 export type DaemonMethod = (typeof DaemonMethods)[keyof typeof DaemonMethods];
@@ -92,4 +105,9 @@ export const DaemonEvents = {
   LocalSendTransferCompleted: "localsend.transfer.completed",
   LocalSendTransferFailed: "localsend.transfer.failed",
   LocalSendTransferCancelled: "localsend.transfer.cancelled",
+  HyprlandSnapshot: "hyprland.snapshot",
+  HyprlandDelta: "hyprland.delta",
+  PairingOverview: "pairing.overview",
+  PhoneDevicePaired: "phone.device.paired",
+  PhoneDeviceRevoked: "phone.device.revoked",
 } as const;

@@ -16,6 +16,7 @@ FloatingWindow {
 
     readonly property var navigation: [
         { label: "Devices" },
+        { label: "Pairing", count: daemon.pairing ? daemon.pairing.claims.length : 0 },
         { label: "Incoming", count: daemon.incoming.length },
         { label: "Transfers" },
         { label: "Quick share" },
@@ -182,6 +183,7 @@ FloatingWindow {
                         currentIndex: window.tab
 
                         DevicesView { theme: window.theme; daemon: window.daemon }
+                        PairingView { theme: window.theme; daemon: window.daemon }
                         IncomingView { theme: window.theme; daemon: window.daemon }
                         TransfersView { theme: window.theme; daemon: window.daemon }
                         QuickShareView { theme: window.theme; daemon: window.daemon }

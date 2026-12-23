@@ -52,6 +52,42 @@ export const ShareConfigSchema = z
   })
   .strict();
 
+const HostSchema = z
+  .string()
+  .min(1)
+  .max(255)
+  .refine((value) => !/[\s\0/]/.test(value), {
+    message: "must be a hostname or IP address without spaces or slashes",
+  });
+
+export const PhoneConfigSchema = z
+  .object({
+    /** Off by default: enabling starts a LAN-facing HTTPS listener. */
+    enabled: z.boolean().default(false),
+    bind_address: HostSchema.default("0.0.0.0"),
+    port: z.number().int().min(1).max(65535).default(4443),
+    /** Empty: advertise the first LAN IPv4 address, else <hostname>.local. */
+    public_host: z
+      .string()
+      .max(255)
+      .refine((value) => value === "" || !/[\s\0/]/.test(value), {
+        message: "must be empty or a hostname/IP without spaces or slashes",
+      })
+      .default(""),
+    /** Empty: serve the PWA from apps/phone/dist in the source tree. */
+    static_dir: DirectorySettingSchema.default(""),
+  })
+  .strict();
+
+export const HyprlandConfigSchema = z
+  .object({
+    /** Actions stay off until the dispatch templates are smoke-tested. */
+    actions_enabled: z.boolean().default(false),
+    /** auto = detect from the Hyprland configuration directory. */
+    dispatch_mode: z.enum(["auto", "lua", "legacy"]).default("auto"),
+  })
+  .strict();
+
 export const DaemonConfigSchema = z
   .object({
     share: ShareConfigSchema.default({
@@ -65,6 +101,17 @@ export const DaemonConfigSchema = z
       auto_accept_paired: false,
       offer_timeout_seconds: 60,
     }),
+    phone: PhoneConfigSchema.default({
+      enabled: false,
+      bind_address: "0.0.0.0",
+      port: 4443,
+      public_host: "",
+      static_dir: "",
+    }),
+    hyprland: HyprlandConfigSchema.default({
+      actions_enabled: false,
+      dispatch_mode: "auto",
+    }),
   })
   .strict();
 
@@ -72,6 +119,8 @@ export type DaemonConfig = z.infer<typeof DaemonConfigSchema>;
 export type ShareConfig = z.infer<typeof ShareConfigSchema>;
 export type QuickShareConfig = z.infer<typeof QuickShareConfigSchema>;
 export type LocalSendConfig = z.infer<typeof LocalSendConfigSchema>;
+export type PhoneConfig = z.infer<typeof PhoneConfigSchema>;
+export type HyprlandConfig = z.infer<typeof HyprlandConfigSchema>;
 
 /** Defaults used when no configuration file exists. */
 export function defaultDaemonConfig(): DaemonConfig {

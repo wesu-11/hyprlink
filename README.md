@@ -3,13 +3,15 @@
 Local-first phone companion and native Quickshell control centre for a
 Hyprland desktop, with LocalSend-compatible file sharing.
 
-**Status: Phase 2 (daemon + Quickshell integration).** The Rust LocalSend
-engine, the Bun daemon bridge and the native Quickshell dashboard are
-implemented. There is no phone pairing, PWA or phone API yet (Phase 3). The
-architecture lives in `docs/architecture/HyprLink-Architecture-v3.6.md`;
-spike evidence is in `docs/spike-results.md`. Real-phone LocalSend
-interoperability was validated separately by the user; anything not recorded
-there is not claimed.
+**Status: Phase 3 (remote-control foundation).** The Rust LocalSend engine,
+the Bun daemon bridge, the native Quickshell dashboard and the Phase 3 phone
+foundation (Hyprland IPC/state, typed action registry, pairing, HTTPS REST,
+authenticated WebSocket and React PWA) are implemented. Real-phone HTTPS
+pairing and workspace control still require the user-run checklist; nothing
+here claims those passed. The architecture lives in
+`docs/architecture/HyprLink-Architecture-v3.6.md`; spike evidence is in
+`docs/spike-results.md`. Real-phone LocalSend interoperability was validated
+separately by the user; anything not recorded there is not claimed.
 
 ## Repository layout
 
@@ -17,6 +19,7 @@ there is not claimed.
 apps/
   cli/                    hyprlinkctl (Bun/TypeScript)
   daemon/                 hyprlinkd (Bun/TypeScript)
+  phone/                  React/TypeScript PWA (phone companion)
 packages/
   protocol/               shared Zod DTOs and versioned IPC envelopes
 native/
@@ -44,6 +47,7 @@ bun install
 
 bun check                 # TypeScript checks
 bun test                  # Bun tests (the Rust bridge test runs only when cargo exists)
+bun run build:phone       # bundles the PWA into apps/phone/dist
 cargo fmt -p hyprlink-ls-engine -- --check # never --all: it reaches the pinned upstream checkout
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace    # Rust unit + IPC integration tests
@@ -97,10 +101,64 @@ Keybinds are never installed automatically. Review
 `hyprlinkctl quick-share keybind-snippet`) and add it to your Hyprland Lua
 configuration yourself.
 
+## Phone remote (Phase 3)
+
+The phone API is **off by default**. It only starts when you enable it in the
+dashboard (Pairing tab) or in the configuration:
+
+```toml
+[phone]
+enabled = true
+bind_address = "0.0.0.0"   # LAN interfaces; never a public address
+port = 4443
+public_host = ""          # empty: first LAN IPv4, else <hostname>.local
+static_dir = ""           # empty: apps/phone/dist in the source tree
+
+[hyprland]
+actions_enabled = false   # enable only after smoke-testing the dispatch templates
+dispatch_mode = "auto"    # auto detects a Lua config from ~/.config/hypr/hyprland.lua
+```
+
+1. Build the PWA once: `bun run build:phone`.
+2. Enable the phone API in the dashboard. On first use the daemon creates a
+   HyprLink development CA and server certificate under
+   `$XDG_STATE_HOME/hyprlink/tls/` (CA key `0600`, directory `0700`). This CA is
+   separate from the LocalSend identity certificate.
+3. Install `ca.pem` on the phone manually (Android: Settings → Security →
+   Install a certificate → CA certificate). The dashboard shows the CA path and
+   SHA-256 fingerprint; compare it before pairing. HyprLink never installs
+   anything on the phone.
+4. Open `https://<host>:4443` on the phone, then start pairing in the dashboard
+   and scan the QR code. The phone sends a claim; nothing is approved until you
+   press Approve on the desktop.
+5. New phones get `state.read` only. Grant `desktop.actions` per phone in the
+   Pairing tab to allow workspace and window operations.
+
+Security boundaries: the credential is a 256-bit token delivered once as an
+`HttpOnly; Secure; SameSite=Strict` cookie and stored only as a SHA-256 hash;
+the QR carries a two-minute single-use secret in the URL fragment, never a
+reusable token; WebSockets require a device-bound single-use ticket obtained
+over the authenticated API; revocation deletes the credential and closes live
+sessions immediately; all requests are Host/Origin-checked, rate-limited and
+served over TLS only (there is no HTTP fallback). Phone pairing and LocalSend
+trust are independent: pairing a phone never trusts it for LocalSend, and vice
+versa.
+
+If the CA is regenerated (for example after deleting the TLS directory), every
+phone must trust the new CA again. Replacing only the server certificate keeps
+existing phone trust. Desktop actions stay disabled by default because the
+exact Lua dispatch expressions must be smoke-tested on the installed Hyprland
+version.
+
 ## Safety boundaries
 
 - No system packages, CA trust stores, firewall rules, udev/uinput permissions
   or systemd units are changed by this repository or its scripts.
+- The phone HTTPS listener is disabled by default, binds only what the
+  configuration says, and never falls back to plaintext HTTP.
+- Desktop actions are disabled by default until the dispatch templates are
+  smoke-tested; remote input, power, clipboard and preview belong to later
+  phases and are not exposed by the phone API.
 - The daemon creates its runtime socket under `$XDG_RUNTIME_DIR/hyprlink`
   (directory `0700`, sockets `0600`); the engine socket follows the same rule.
 - The engine reads no Wayland/Hyprland variables; only `hyprlinkd` touches the

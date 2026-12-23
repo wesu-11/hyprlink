@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 import { join, isAbsolute } from "node:path";
+import { homedir } from "node:os";
 import { statSync } from "node:fs";
 import { parseArgs } from "node:util";
 import {
@@ -14,12 +15,19 @@ import {
   saveConfig,
   type DaemonConfig,
 } from "./config/index.ts";
-import { applySettingsUpdate, setDefaultPeerInConfig, settingsView } from "./settings/view.ts";
+import {
+  applySettingsUpdate,
+  setDefaultPeerInConfig,
+  setPhoneEnabledInConfig,
+  settingsView,
+} from "./settings/view.ts";
 import { DaemonIpcServer } from "./ipc/daemon-server.ts";
 import { EngineClient } from "./ipc/engine-client.ts";
 import { RequestError } from "./ipc/errors.ts";
 import { LocalSendService } from "./localsend/service.ts";
 import { LocalSendState } from "./localsend/state.ts";
+import { HyprlandService } from "./hyprland/service.ts";
+import { PhoneService } from "./phone/service.ts";
 import { ArtifactRegistry } from "./quick-share/artifacts.ts";
 import { waylandClipboardRunner } from "./quick-share/clipboard.ts";
 import { QuickShareService } from "./quick-share/service.ts";
@@ -134,6 +142,7 @@ export async function runDaemon(args: string[]): Promise<number> {
   ensurePrivateDir(paths.runtimeDir);
   ensurePrivateDir(paths.shareDir);
   ensurePrivateDir(paths.dataDir);
+  ensurePrivateDir(paths.stateDir);
   const session = detectSession();
   const capabilities = detectCapabilities();
   if (!session.hyprland) {
@@ -199,6 +208,44 @@ export async function runDaemon(args: string[]): Promise<number> {
     localsend,
     clipboardRunner: () => waylandClipboardRunner(),
   });
+
+  // Hyprland publishes desktop state to the local dashboard and paired phones.
+  let phone: PhoneService | undefined;
+  const hyprland = new HyprlandService({
+    env: process.env,
+    logger: logger.child("hyprland"),
+    hyprlandConfigDir: join(
+      process.env["XDG_CONFIG_HOME"] ?? join(homedir(), ".config"),
+      "hypr",
+    ),
+    dispatchMode: config.hyprland.dispatch_mode,
+    actionsEnabled: () => config.hyprland.actions_enabled,
+    onSnapshot: (snapshot) => {
+      server?.broadcast("hyprland.snapshot", snapshot);
+      phone?.broadcastDesktopSnapshot(snapshot);
+    },
+    onDelta: (delta) => {
+      server?.broadcast("hyprland.delta", delta);
+      phone?.broadcastDesktopDelta(delta);
+    },
+  });
+
+  phone = new PhoneService({
+    config: () => config,
+    paths,
+    logger: logger.child("phone"),
+    snapshot: () => hyprland.snapshot,
+    executeAction: (request, actor) => hyprland.executeAction(request, actor),
+    staticDir:
+      config.phone.static_dir !== ""
+        ? config.phone.static_dir
+        : join(import.meta.dir, "../../phone/dist"),
+    onEvent: (event, data) => server?.broadcast(event, data),
+  });
+  const phoneService = phone;
+
+  capabilities.hyprland = hyprland.available;
+  capabilities.phoneApi = phoneService.enabled;
 
   const updateSettings = async (
     patch: Parameters<typeof applySettingsUpdate>[1],
@@ -313,7 +360,11 @@ export async function runDaemon(args: string[]): Promise<number> {
         session,
         engine: engineClient.health,
       }),
-      capabilities: () => capabilities,
+      capabilities: () => ({
+        ...capabilities,
+        hyprland: hyprland.available,
+        phoneApi: phoneService.enabled,
+      }),
       engineStatus: () => ({ health: engineClient.health, status: engineClient.status }),
       localsend: {
         getSnapshot: () => state.snapshot(),
@@ -347,6 +398,45 @@ export async function runDaemon(args: string[]): Promise<number> {
         get: () => settingsView(config, state.statusResult().status),
         update: updateSettings,
       },
+      hyprland: {
+        getSnapshot: () => hyprland.snapshot,
+        action: (params) => hyprland.executeAction(params, { kind: "desktop" }),
+      },
+      phone: {
+        getStatus: () => phoneService.overview(),
+        setEnabled: (enabled) => {
+          const previous = config;
+          if (previous.phone.enabled !== enabled) {
+            const next = setPhoneEnabledInConfig(previous, enabled);
+            saveConfig(configPath, next);
+            config = next;
+          }
+          try {
+            return phoneService.setEnabled(enabled);
+          } catch (error) {
+            if (previous.phone.enabled !== enabled) {
+              saveConfig(configPath, previous);
+              config = previous;
+            }
+            throw error;
+          }
+        },
+        getTlsInfo: () => phoneService.tlsInfo(),
+        startPairing: () => phoneService.startPairing(),
+        cancelPairing: () => {
+          phoneService.cancelPairing();
+          return phoneService.overview();
+        },
+        approve: (claimId) => phoneService.approveClaim(claimId),
+        reject: (claimId) => {
+          phoneService.rejectClaim(claimId);
+          return phoneService.overview();
+        },
+        listDevices: () => ({ devices: phoneService.listDevices() }),
+        revokeDevice: (deviceId) => ({ revoked: phoneService.revokeDevice(deviceId) }),
+        setPermissions: (deviceId, permissions) =>
+          phoneService.setPermissions(deviceId, permissions),
+      },
     },
     onDesktopUiClientsChanged: (count) => {
       if (count === 0) enforceApprovalSurface();
@@ -359,6 +449,8 @@ export async function runDaemon(args: string[]): Promise<number> {
     artifacts.close();
     throw error;
   }
+  hyprland.start();
+  phoneService.start();
   localsend.start();
 
   logger.info("hyprlinkd started", {
@@ -383,8 +475,10 @@ export async function runDaemon(args: string[]): Promise<number> {
   });
 
   await shutdown;
+  hyprland.stop();
   localsend.stop();
   await server.stop();
+  phoneService.stop();
   artifacts.close();
   logger.info("hyprlinkd stopped");
   return 0;

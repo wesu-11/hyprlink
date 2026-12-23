@@ -8,8 +8,13 @@ import {
   DaemonEvents,
   DaemonMethods,
   DaemonStatusResultSchema,
+  DesktopActionRequestSchema,
   EngineGetStatusResultSchema,
   LineFramer,
+  PairingApproveParamsSchema,
+  PairingRejectParamsSchema,
+  PhoneDeviceRevokeParamsSchema,
+  PhoneDeviceSetPermissionsParamsSchema,
   ProtocolError,
   decodeEnvelope,
   encodeEnvelope,
@@ -19,6 +24,9 @@ import {
   type ClientRole,
   type DaemonCapabilities,
   type DaemonStatusResult,
+  type DesktopActionRequest,
+  type DesktopActionResult,
+  type DesktopStateSnapshot,
   type EngineGetStatusResult,
   type Envelope,
   type LocalSendCancelResult,
@@ -36,6 +44,10 @@ import {
   type LocalSendStatusResult,
   type LocalSendTransfersResult,
   type PairedDevicesResult,
+  type PairingChallenge,
+  type PairingOverview,
+  type PhoneDevice,
+  type PhoneTlsInfo,
   type QuickShareArtifactsResult,
   type QuickShareResult,
   type RequestEnvelope,
@@ -81,6 +93,25 @@ export interface DaemonIpcHandlers {
   settings: {
     get(): SettingsView;
     update(params: SettingsUpdateParams): Promise<SettingsView>;
+  };
+  hyprland: {
+    getSnapshot(): DesktopStateSnapshot;
+    action(params: DesktopActionRequest): Promise<DesktopActionResult>;
+  };
+  phone: {
+    getStatus(): PairingOverview;
+    setEnabled(enabled: boolean): PairingOverview | Promise<PairingOverview>;
+    getTlsInfo(): PhoneTlsInfo | null;
+    startPairing(): PairingChallenge;
+    cancelPairing(): PairingOverview;
+    approve(claimId: string): PhoneDevice;
+    reject(claimId: string): PairingOverview;
+    listDevices(): { devices: PhoneDevice[] };
+    revokeDevice(deviceId: string): { revoked: boolean };
+    setPermissions(
+      deviceId: string,
+      permissions: PhoneDevice["permissions"],
+    ): PhoneDevice;
   };
 }
 
@@ -414,6 +445,37 @@ export class DaemonIpcServer {
         }),
       (params) => handlers.settings.update(params as SettingsUpdateParams),
     );
+
+    const hyprland = handlers.hyprland;
+    add(DaemonMethods.HyprlandGetSnapshot, EMPTY_PARAMS, () => hyprland.getSnapshot());
+    add(DaemonMethods.HyprlandAction, DesktopActionRequestSchema, (params) =>
+      hyprland.action(params),
+    );
+
+    const phone = handlers.phone;
+    add(DaemonMethods.PhoneGetStatus, EMPTY_PARAMS, () => phone.getStatus());
+    add(
+      DaemonMethods.PhoneSetEnabled,
+      z.object({ enabled: z.boolean() }).strict(),
+      (params) => phone.setEnabled(params.enabled),
+    );
+    add(DaemonMethods.PhoneGetTlsInfo, EMPTY_PARAMS, () => phone.getTlsInfo());
+    add(DaemonMethods.PairingStart, EMPTY_PARAMS, () => phone.startPairing());
+    add(DaemonMethods.PairingCancel, EMPTY_PARAMS, () => phone.cancelPairing());
+    add(DaemonMethods.PairingList, EMPTY_PARAMS, () => phone.getStatus());
+    add(DaemonMethods.PairingApprove, PairingApproveParamsSchema, (params) =>
+      phone.approve(params.claimId),
+    );
+    add(DaemonMethods.PairingReject, PairingRejectParamsSchema, (params) =>
+      phone.reject(params.claimId),
+    );
+    add(DaemonMethods.DevicesListPhones, EMPTY_PARAMS, () => phone.listDevices());
+    add(DaemonMethods.DevicesRevokePhone, PhoneDeviceRevokeParamsSchema, (params) =>
+      phone.revokeDevice(params.deviceId),
+    );
+    add(DaemonMethods.DevicesSetPermissions, PhoneDeviceSetPermissionsParamsSchema, (params) =>
+      phone.setPermissions(params.deviceId, params.permissions),
+    );
   }
 
   #onData(socket: Bun.Socket<ClientData>, data: Buffer): void {
@@ -511,7 +573,7 @@ export class DaemonIpcServer {
         role: socket.data.role,
         socket,
       });
-      return makeResult(id, result ?? {});
+      return makeResult(id, result === undefined ? {} : result);
     } catch (error) {
       if (error instanceof RequestError) {
         return makeError(id, error.code, error.message);

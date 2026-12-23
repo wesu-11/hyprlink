@@ -61,4 +61,45 @@ describe("daemon config", () => {
       DaemonConfigSchema.parse({ share: { screenshot_directory: "/tmp/\0evil" } }),
     ).toThrow();
   });
+
+  test("phone and Hyprland defaults are safe: no listener, no actions", () => {
+    const config = defaultDaemonConfig();
+    expect(config.phone.enabled).toBe(false);
+    expect(config.phone.bind_address).toBe("0.0.0.0");
+    expect(config.phone.port).toBe(4443);
+    expect(config.phone.public_host).toBe("");
+    expect(config.hyprland.actions_enabled).toBe(false);
+    expect(config.hyprland.dispatch_mode).toBe("auto");
+  });
+
+  test("parses explicit phone and Hyprland settings", () => {
+    const loaded = load(`
+[phone]
+enabled = true
+bind_address = "192.168.1.5"
+port = 8443
+public_host = "hyprlink.local"
+
+[hyprland]
+actions_enabled = true
+dispatch_mode = "lua"
+`);
+    expect(loaded.config.phone).toMatchObject({
+      enabled: true,
+      bind_address: "192.168.1.5",
+      port: 8443,
+      public_host: "hyprlink.local",
+    });
+    expect(loaded.config.hyprland.actions_enabled).toBe(true);
+    expect(loaded.config.hyprland.dispatch_mode).toBe("lua");
+  });
+
+  test("rejects unsafe phone settings", () => {
+    expect(() => load('[phone]\nstatic_dir = "relative/dist"\n')).toThrow(ConfigError);
+    expect(() => load("[phone]\nport = 0\n")).toThrow(ConfigError);
+    expect(() => load("[phone]\nport = 70000\n")).toThrow(ConfigError);
+    expect(() => load('[phone]\nbind_address = "/tmp/socket"\n')).toThrow(ConfigError);
+    expect(() => load('[phone]\nunknown_key = true\n')).toThrow(ConfigError);
+    expect(() => load('[hyprland]\ndispatch_mode = "magic"\n')).toThrow(ConfigError);
+  });
 });

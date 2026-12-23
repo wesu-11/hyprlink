@@ -7,6 +7,7 @@
   "scripts": {
     "test": "bun test",
     "typecheck": "bun check",
+    "build:phone": "bun run --cwd apps/phone build",
     "doctor": "bun apps/cli/src/main.ts doctor",
     "daemon": "bun apps/daemon/src/main.ts",
     "engine": "cargo run -p hyprlink-ls-engine",

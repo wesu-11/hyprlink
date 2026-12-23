@@ -47,18 +47,21 @@ export function applySettingsUpdate(
   const share = patch.share;
   const localsend = patch.localsend;
   return DaemonConfigSchema.parse({
+    ...config,
     share: {
+      ...config.share,
       screenshot_directory:
         share?.screenshotDirectory ?? config.share.screenshot_directory,
       downloads_directory: share?.downloadsDirectory ?? config.share.downloads_directory,
-      default_recipient_fingerprint: config.share.default_recipient_fingerprint,
       quick_share: {
+        ...config.share.quick_share,
         local_shortcuts_enabled:
           share?.localShortcutsEnabled ??
           config.share.quick_share.local_shortcuts_enabled,
       },
     },
     localsend: {
+      ...config.localsend,
       receive_directory:
         localsend?.receiveDir ?? config.localsend.receive_directory,
       auto_accept_paired:
@@ -83,5 +86,22 @@ export function setDefaultPeerInConfig(
   return DaemonConfigSchema.parse({
     ...config,
     share: { ...config.share, default_recipient_fingerprint: fingerprint },
+  });
+}
+
+/**
+ * Persists the phone API enable switch.
+ *
+ * Kept separate from {@link applySettingsUpdate}: enabling the phone API binds
+ * a LAN listener, so it has its own explicit daemon command and never rides
+ * along with an unrelated settings patch.
+ */
+export function setPhoneEnabledInConfig(
+  config: DaemonConfig,
+  enabled: boolean,
+): DaemonConfig {
+  return DaemonConfigSchema.parse({
+    ...config,
+    phone: { ...config.phone, enabled },
   });
 }

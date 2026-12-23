@@ -168,10 +168,6 @@ pub(crate) struct Permit {
 }
 
 impl Permit {
-    pub fn request_id(&self) -> &str {
-        &self.request_id
-    }
-
     pub fn complete(mut self, response: Response) {
         self.completed = true;
         self.cache.finish(&self.request_id, response);

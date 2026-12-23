@@ -73,6 +73,13 @@ pub struct PairedDevices {
     devices: BTreeMap<String, PairedDevice>,
 }
 
+/// Fingerprints are SHA-256 hex and canonically uppercase. Normalizing at
+/// every lookup/store boundary means a lowercase client cannot create a
+/// pairing the uppercase discovery identity never matches.
+fn normalize_fingerprint(fingerprint: &str) -> String {
+    fingerprint.to_ascii_uppercase()
+}
+
 impl PairedDevices {
     pub fn load(dir: &Path) -> Result<Self> {
         ensure_private_dir(dir)?;
@@ -94,6 +101,11 @@ impl PairedDevices {
                 serde_json::from_str::<PairedDevicesFile>(&text)
                     .with_context(context)?
                     .devices
+                    .into_iter()
+                    // A legacy or hand-edited file may hold non-canonical keys;
+                    // normalize on load so they still match discovery.
+                    .map(|(fingerprint, device)| (normalize_fingerprint(&fingerprint), device))
+                    .collect()
             }
             Err(error) if error.kind() == ErrorKind::NotFound => BTreeMap::new(),
             Err(error) => return Err(error).context(format!("could not read {}", path.display())),
@@ -102,11 +114,12 @@ impl PairedDevices {
     }
 
     pub fn contains(&self, fingerprint: &str) -> bool {
-        self.devices.contains_key(fingerprint)
+        self.devices
+            .contains_key(&normalize_fingerprint(fingerprint))
     }
 
     pub fn get(&self, fingerprint: &str) -> Option<&PairedDevice> {
-        self.devices.get(fingerprint)
+        self.devices.get(&normalize_fingerprint(fingerprint))
     }
 
     pub fn len(&self) -> usize {
@@ -123,8 +136,10 @@ impl PairedDevices {
         alias: String,
         channels: Vec<PairedChannel>,
     ) -> Result<()> {
-        self.devices
-            .insert(fingerprint, PairedDevice { alias, channels });
+        self.devices.insert(
+            normalize_fingerprint(&fingerprint),
+            PairedDevice { alias, channels },
+        );
         self.save()
     }
 
@@ -134,7 +149,7 @@ impl PairedDevices {
         alias: &str,
         channels: Vec<PairedChannel>,
     ) -> Result<()> {
-        let Some(device) = self.devices.get_mut(fingerprint) else {
+        let Some(device) = self.devices.get_mut(&normalize_fingerprint(fingerprint)) else {
             return Ok(());
         };
         if device.alias == alias && device.channels == channels {
@@ -146,7 +161,7 @@ impl PairedDevices {
     }
 
     pub fn remove(&mut self, fingerprint: &str) -> Result<bool> {
-        match self.devices.remove(fingerprint) {
+        match self.devices.remove(&normalize_fingerprint(fingerprint)) {
             Some(_) => {
                 self.save()?;
                 Ok(true)
@@ -270,5 +285,42 @@ mod tests {
         )
         .unwrap();
         assert!(PairedDevices::load(dir.path()).is_err());
+    }
+
+    #[test]
+    fn fingerprints_are_normalized_to_uppercase() {
+        let dir = temp_dir();
+        let mut paired = PairedDevices::load(dir.path()).unwrap();
+        paired
+            .insert(
+                "aabbcc".to_string(),
+                "Phone".to_string(),
+                vec![channel("192.168.1.2")],
+            )
+            .unwrap();
+        // Any case finds the same saved pairing.
+        assert!(paired.contains("AABBCC"));
+        assert!(paired.contains("aabbcc"));
+        assert!(paired.get("AaBbCc").is_some());
+        // The on-disk key is canonical, so a restarted engine sees it too.
+        let text = std::fs::read_to_string(dir.path().join(PAIRED_FILE)).unwrap();
+        assert!(text.contains("AABBCC"));
+        assert!(!text.contains("aabbcc"));
+        // Forget works regardless of case.
+        assert!(paired.remove("AaBbCc").unwrap());
+        assert!(!paired.contains("AABBCC"));
+    }
+
+    #[test]
+    fn lowercase_keys_in_an_existing_file_are_normalized_on_load() {
+        let dir = temp_dir();
+        std::fs::write(
+            dir.path().join(PAIRED_FILE),
+            r#"{"version":1,"devices":{"aabbcc":{"alias":"Phone","channels":[]}}}"#,
+        )
+        .unwrap();
+        let paired = PairedDevices::load(dir.path()).unwrap();
+        assert!(paired.contains("AABBCC"));
+        assert!(paired.get("aabbcc").is_some());
     }
 }

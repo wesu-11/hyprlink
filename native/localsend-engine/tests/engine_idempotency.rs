@@ -182,6 +182,10 @@ async fn repeated_send_request_returns_the_original_transfer() {
         .discover_manual("127.0.0.1", receiver.port())
         .await
         .expect("manual discovery");
+    sender
+        .handle
+        .pair_device(&receiver.fingerprint())
+        .expect("pair the receiver");
 
     let source_dir = tempfile::tempdir().unwrap();
     let source = source_dir.path().join("idempotent.txt");

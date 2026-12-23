@@ -22,9 +22,14 @@ use std::time::{Duration, SystemTime};
 
 use localsend::util::filename::{self, Rules};
 
-/// Prefix of in-progress receive files. They are never user-visible names:
-/// only files this process created under this prefix are ever removed.
+/// Prefix of in-progress receive files. Published files never start with it
+/// (a sender-supplied name with the prefix is renamed on publish), so it is
+/// reserved for staging only.
 pub const PARTIAL_PREFIX: &str = ".hyprlink-partial-";
+
+/// Suffix of in-progress receive files: together with the numeric pid and a
+/// UUID it positively identifies a staging file rather than a user file.
+pub const PARTIAL_SUFFIX: &str = ".hyprlink-staging";
 
 /// Orphaned partial files older than this are cleaned up on startup. Recent
 /// ones are protected: another engine instance may still be writing them.
@@ -37,6 +42,8 @@ const MAX_COMPONENTS: usize = 64;
 const MAX_WIRE_NAME_BYTES: usize = 4096;
 const MAX_COLLISION_ATTEMPTS: u32 = 10_000;
 const READ_CHUNK: usize = 512 * 1024;
+/// Upper bound on configured quick-share roots (cache, screenshot, downloads).
+pub const MAX_APPROVED_ROOTS: usize = 16;
 
 // openat2(2) resolve flags (Linux uapi).
 const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
@@ -59,6 +66,9 @@ pub enum PathError {
         source: io::Error,
     },
     NotRegularFile(PathBuf),
+    /// The file is not inside any of the approved share roots.
+    OutsideApprovedRoots(PathBuf),
+    TooManyRoots,
     NotEnoughSpace {
         needed: u64,
         available: u64,
@@ -76,6 +86,12 @@ impl fmt::Display for PathError {
             PathError::NotRegularFile(path) => {
                 write!(formatter, "{} is not a regular file", path.display())
             }
+            PathError::OutsideApprovedRoots(path) => write!(
+                formatter,
+                "{} is not inside an approved share directory",
+                path.display()
+            ),
+            PathError::TooManyRoots => write!(formatter, "too many approved share directories"),
             PathError::NotEnoughSpace { needed, available } => write!(
                 formatter,
                 "not enough free space: {needed} bytes needed, {available} available"
@@ -237,6 +253,172 @@ pub fn collect_send_paths(selected: &[PathBuf]) -> Result<SendCollection, PathEr
     Ok((files, skipped))
 }
 
+/// Opens copied clipboard files (from `text/uri-list`).
+///
+/// Each path is opened once from `/` with `RESOLVE_NO_SYMLINKS`; only regular
+/// files are accepted. Directories, special files and symlinks are rejected,
+/// and the same handle is streamed later.
+pub fn collect_clipboard_files(selected: &[PathBuf]) -> Result<SendCollection, PathError> {
+    let root = open_root()?;
+    let mut files = Vec::new();
+    for path in selected {
+        let absolute = if path.is_absolute() {
+            path.clone()
+        } else {
+            std::env::current_dir()
+                .map_err(|error| io_error(path, error))?
+                .join(path)
+        };
+        let relative = relative_components(&absolute)?;
+        let handle = open_beneath(root.as_raw_fd(), &relative)?;
+        let file = File::from(handle);
+        let metadata = file
+            .metadata()
+            .map_err(|error| io_error(&absolute, error))?;
+        if !metadata.is_file() {
+            return Err(PathError::NotRegularFile(absolute));
+        }
+        let name = absolute
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .ok_or(PathError::Empty)?;
+        files.push(OpenedFile {
+            wire_name: sanitize_wire_component(&name),
+            size: metadata.len(),
+            metadata,
+            file,
+        });
+    }
+    Ok((files, Vec::new()))
+}
+
+/// The directories quick-share artifact sends may read from.
+///
+/// Roots are canonicalized once when the daemon publishes them. Opening a file
+/// re-resolves it beneath the root with `openat2` and no symlink traversal, so
+/// a path swap after the check cannot escape the approved directory.
+#[derive(Debug, Default)]
+pub struct ApprovedRoots {
+    roots: Vec<PathBuf>,
+}
+
+impl ApprovedRoots {
+    pub fn new(roots: &[PathBuf]) -> Result<Self, PathError> {
+        if roots.len() > MAX_APPROVED_ROOTS {
+            return Err(PathError::TooManyRoots);
+        }
+        let home = crate::config::home_dir();
+        let mut canonical: Vec<PathBuf> = Vec::new();
+        for root in roots {
+            if !root.is_absolute() {
+                return Err(io_error(
+                    root,
+                    io::Error::new(io::ErrorKind::InvalidInput, "share root must be absolute"),
+                ));
+            }
+            let resolved = std::fs::canonicalize(root).map_err(|error| io_error(root, error))?;
+            let metadata =
+                std::fs::metadata(&resolved).map_err(|error| io_error(&resolved, error))?;
+            if !metadata.is_dir() {
+                return Err(io_error(
+                    &resolved,
+                    io::Error::new(io::ErrorKind::InvalidInput, "share root is not a directory"),
+                ));
+            }
+            if resolved == Path::new("/") {
+                return Err(io_error(
+                    &resolved,
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "refusing the filesystem root as a share root",
+                    ),
+                ));
+            }
+            if home.as_deref().is_some_and(|home| home == resolved) {
+                return Err(io_error(
+                    &resolved,
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "refusing the home directory itself as a share root",
+                    ),
+                ));
+            }
+            if !canonical.contains(&resolved) {
+                canonical.push(resolved);
+            }
+        }
+        Ok(Self { roots: canonical })
+    }
+
+    pub fn roots(&self) -> &[PathBuf] {
+        &self.roots
+    }
+
+    /// Opens `path` beneath one approved root, without following symlinks.
+    pub fn open_file(&self, path: &Path) -> Result<OpenedFile, PathError> {
+        if !path.is_absolute() || path.as_os_str().as_bytes().contains(&0) {
+            return Err(PathError::AbsoluteOrInvalid);
+        }
+        for root in &self.roots {
+            let Ok(relative) = path.strip_prefix(root) else {
+                continue;
+            };
+            let relative = normalize_relative(relative)?;
+            if relative.as_os_str().is_empty() {
+                continue;
+            }
+            let root_handle = open_directory(root)?;
+            let handle = open_beneath(root_handle.as_raw_fd(), &relative)?;
+            let file = File::from(handle);
+            let metadata = file.metadata().map_err(|error| io_error(path, error))?;
+            if !metadata.is_file() {
+                return Err(PathError::NotRegularFile(path.to_path_buf()));
+            }
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .ok_or(PathError::Empty)?;
+            return Ok(OpenedFile {
+                wire_name: sanitize_wire_component(&name),
+                size: metadata.len(),
+                metadata,
+                file,
+            });
+        }
+        Err(PathError::OutsideApprovedRoots(path.to_path_buf()))
+    }
+}
+
+/// Rejects `..` and absolute components in a path that is already known to be
+/// lexically beneath a root.
+fn normalize_relative(path: &Path) -> Result<PathBuf, PathError> {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(name) => normalized.push(name),
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(PathError::Traversal)
+            }
+        }
+    }
+    Ok(normalized)
+}
+
+/// Opens a canonical directory without following symlinks.
+fn open_directory(path: &Path) -> Result<OwnedFd, PathError> {
+    let root = open_root()?;
+    let relative = relative_components(path)?;
+    openat2(
+        root.as_raw_fd(),
+        &relative,
+        libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        0,
+        RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS,
+    )
+    .map_err(|error| io_error(path, error))
+}
+
 /// Walks `dir` through its directory handle, opening every entry relative to
 /// it. Symlinks and special files are skipped, never followed.
 fn walk_directory(
@@ -343,7 +525,7 @@ impl StagedDestination {
         let desired_name = relative.file_name().to_string();
         for _ in 0..16 {
             let temp_path = parent.join(format!(
-                "{PARTIAL_PREFIX}{}-{}",
+                "{PARTIAL_PREFIX}{}-{}{PARTIAL_SUFFIX}",
                 std::process::id(),
                 uuid::Uuid::new_v4()
             ));
@@ -387,10 +569,9 @@ impl StagedDestination {
     /// Publishes the finished file under a collision-free name without ever
     /// overwriting an existing file. Returns the final path.
     pub fn publish(&mut self) -> Result<PathBuf, PathError> {
+        let desired = publishable_name(&self.desired_name);
         for attempt in 0..MAX_COLLISION_ATTEMPTS {
-            let candidate = self
-                .parent
-                .join(collision_name(&self.desired_name, attempt));
+            let candidate = self.parent.join(collision_name(&desired, attempt));
             match rename_noreplace(&self.temp_path, &candidate) {
                 Ok(()) => {
                     self.published = true;
@@ -622,7 +803,7 @@ fn cleanup_directory(
         let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
             continue;
         };
-        if !name.starts_with(PARTIAL_PREFIX) {
+        if !is_staging_name(&name) {
             continue;
         }
         // `DirEntry::metadata` does not traverse symlinks either.
@@ -661,6 +842,33 @@ fn sanitize_wire_component(name: &str) -> String {
     } else {
         sanitized
     }
+}
+
+/// A completed file never uses the staging prefix: a sender-supplied name that
+/// looks like a staging file is renamed instead of being mistaken for one.
+fn publishable_name(name: &str) -> String {
+    if name.starts_with(PARTIAL_PREFIX) {
+        format!("received-{name}")
+    } else {
+        name.to_string()
+    }
+}
+
+/// True only for the exact staging shape this engine creates:
+/// `.hyprlink-partial-<pid>-<uuid>.hyprlink-staging`.
+pub fn is_staging_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(PARTIAL_PREFIX) else {
+        return false;
+    };
+    let Some(rest) = rest.strip_suffix(PARTIAL_SUFFIX) else {
+        return false;
+    };
+    let Some((pid, id)) = rest.split_once('-') else {
+        return false;
+    };
+    !pid.is_empty()
+        && pid.bytes().all(|byte| byte.is_ascii_digit())
+        && uuid::Uuid::parse_str(id).is_ok()
 }
 
 fn relative_components(path: &Path) -> Result<PathBuf, PathError> {
@@ -975,21 +1183,32 @@ mod tests {
             .unwrap();
     }
 
+    fn staging_name() -> String {
+        format!(
+            "{PARTIAL_PREFIX}{}-{}{PARTIAL_SUFFIX}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        )
+    }
+
     #[test]
     fn crash_cleanup_removes_only_old_partials() {
         let dir = temp_dir();
         let root = dir.path().join("HyprLink");
         std::fs::create_dir_all(root.join("nested")).unwrap();
-        let old = root.join(format!("{PARTIAL_PREFIX}old"));
-        let old_nested = root.join("nested").join(format!("{PARTIAL_PREFIX}old"));
-        let recent = root.join(format!("{PARTIAL_PREFIX}recent"));
+        let old = root.join(staging_name());
+        let old_nested = root.join("nested").join(staging_name());
+        let recent = root.join(staging_name());
         let unrelated = root.join("keep.txt");
-        for path in [&old, &old_nested, &recent, &unrelated] {
+        // A legitimate completed file that merely looks reserved.
+        let legit = root.join(format!("{PARTIAL_PREFIX}legit.txt"));
+        for path in [&old, &old_nested, &recent, &unrelated, &legit] {
             std::fs::write(path, b"data").unwrap();
         }
         age_file(&old, PARTIAL_MAX_AGE + Duration::from_secs(60));
         age_file(&old_nested, PARTIAL_MAX_AGE + Duration::from_secs(60));
         age_file(&unrelated, PARTIAL_MAX_AGE + Duration::from_secs(60));
+        age_file(&legit, PARTIAL_MAX_AGE + Duration::from_secs(60));
 
         let cleanup = cleanup_partial_files(&root, PARTIAL_MAX_AGE);
         assert_eq!(cleanup.removed, 2);
@@ -998,6 +1217,7 @@ mod tests {
         assert!(!old_nested.exists());
         assert!(recent.exists(), "recent partials may be active");
         assert!(unrelated.exists(), "unrelated files are never touched");
+        assert!(legit.exists(), "completed files are never cleaned up");
     }
 
     #[test]
@@ -1010,10 +1230,10 @@ mod tests {
         let target = outside.join("precious.txt");
         std::fs::write(&target, b"precious").unwrap();
         age_file(&target, PARTIAL_MAX_AGE + Duration::from_secs(60));
-        // A symlink whose name looks like a partial file.
-        symlink(&target, root.join(format!("{PARTIAL_PREFIX}link"))).unwrap();
-        // A symlinked directory containing an old partial.
-        let outside_partial = outside.join(format!("{PARTIAL_PREFIX}outside"));
+        // A symlink whose name looks like a staging file.
+        symlink(&target, root.join(staging_name())).unwrap();
+        // A symlinked directory containing an old staging file.
+        let outside_partial = outside.join(staging_name());
         std::fs::write(&outside_partial, b"outside").unwrap();
         age_file(&outside_partial, PARTIAL_MAX_AGE + Duration::from_secs(60));
         symlink(&outside, root.join("linked-dir")).unwrap();
@@ -1029,7 +1249,7 @@ mod tests {
         let dir = temp_dir();
         let real = dir.path().join("real");
         std::fs::create_dir_all(&real).unwrap();
-        let partial = real.join(format!("{PARTIAL_PREFIX}old"));
+        let partial = real.join(staging_name());
         std::fs::write(&partial, b"x").unwrap();
         age_file(&partial, PARTIAL_MAX_AGE + Duration::from_secs(60));
         let link = dir.path().join("link");
@@ -1038,5 +1258,94 @@ mod tests {
         let cleanup = cleanup_partial_files(&link, PARTIAL_MAX_AGE);
         assert_eq!(cleanup.removed, 0);
         assert!(partial.exists());
+    }
+
+    #[test]
+    fn published_files_never_use_the_staging_prefix() {
+        let dir = temp_dir();
+        let root = dir.path().join("HyprLink");
+        let relative = RelativePath::parse(".hyprlink-partial-important.txt").unwrap();
+        let mut staged = StagedDestination::create(&root, &relative).unwrap();
+        let published = staged.publish().unwrap();
+        let name = published.file_name().unwrap().to_str().unwrap();
+        assert!(
+            !name.starts_with(PARTIAL_PREFIX),
+            "published name must not look staged: {name}"
+        );
+        assert!(published.exists());
+        assert!(!is_staging_name(name));
+    }
+
+    #[test]
+    fn approved_roots_open_only_files_beneath_them() {
+        let dir = temp_dir();
+        let root = dir.path().join("share");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(root.join("nested")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("nested/note.txt"), b"hello").unwrap();
+        std::fs::write(outside.join("secret.txt"), b"secret").unwrap();
+
+        let roots = ApprovedRoots::new(std::slice::from_ref(&root)).unwrap();
+        let opened = roots.open_file(&root.join("nested/note.txt")).unwrap();
+        assert_eq!(opened.size, 5);
+        assert_eq!(opened.wire_name, "note.txt");
+
+        let error = roots.open_file(&outside.join("secret.txt")).unwrap_err();
+        assert!(matches!(error, PathError::OutsideApprovedRoots(_)));
+
+        // A lexical escape inside the root prefix is rejected, not normalized.
+        let error = roots
+            .open_file(&root.join("nested/../../outside/secret.txt"))
+            .unwrap_err();
+        assert!(matches!(error, PathError::Traversal));
+
+        // A symlink inside the root cannot redirect the open outside it.
+        symlink(outside.join("secret.txt"), root.join("escape.txt")).unwrap();
+        let error = roots.open_file(&root.join("escape.txt")).unwrap_err();
+        assert!(matches!(error, PathError::Io { .. }));
+    }
+
+    #[test]
+    fn approved_roots_reject_dangerous_roots() {
+        assert!(ApprovedRoots::new(&[PathBuf::from("/")]).is_err());
+        assert!(ApprovedRoots::new(&[PathBuf::from("relative/dir")]).is_err());
+        if let Some(home) = crate::config::home_dir() {
+            assert!(
+                ApprovedRoots::new(std::slice::from_ref(&home)).is_err(),
+                "the home directory itself must not be a share root"
+            );
+        }
+        let many: Vec<PathBuf> = (0..MAX_APPROVED_ROOTS + 1)
+            .map(|index| PathBuf::from(format!("/tmp/many-{index}")))
+            .collect();
+        assert!(matches!(
+            ApprovedRoots::new(&many).unwrap_err(),
+            PathError::TooManyRoots
+        ));
+    }
+
+    #[test]
+    fn clipboard_files_are_regular_files_only() {
+        let dir = temp_dir();
+        let file = dir.path().join("note.txt");
+        std::fs::write(&file, b"data").unwrap();
+        let (files, skipped) = collect_clipboard_files(std::slice::from_ref(&file)).unwrap();
+        assert_eq!(files.len(), 1);
+        assert!(skipped.is_empty());
+
+        let sub = dir.path().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        assert!(matches!(
+            collect_clipboard_files(&[sub]).unwrap_err(),
+            PathError::NotRegularFile(_)
+        ));
+
+        let link = dir.path().join("link.txt");
+        symlink(&file, &link).unwrap();
+        assert!(matches!(
+            collect_clipboard_files(&[link]).unwrap_err(),
+            PathError::Io { .. }
+        ));
     }
 }

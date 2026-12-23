@@ -4,5 +4,8 @@ export * from "./envelope.ts";
 export * from "./framing.ts";
 export * from "./methods.ts";
 export * from "./engine.ts";
+export * from "./localsend.ts";
 export * from "./daemon.ts";
+export * from "./settings.ts";
+export * from "./quick-share.ts";
 export * from "./paths.ts";

@@ -1,0 +1,30 @@
+[Unit]
+Description=HyprLink LocalSend engine
+Documentation=file:%h/.local/share/hyprlink/README.md
+# Network/protocol process. It deliberately does NOT depend on
+# graphical-session.target and never reads WAYLAND_DISPLAY or
+# HYPRLAND_INSTANCE_SIGNATURE: it keeps running while the desktop daemon
+# restarts. XDG_RUNTIME_DIR is provided by the systemd user manager.
+After=network.target
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=%h/.local/share/hyprlink/bin/hyprlink-ls-engine
+Environment=HYPRLINK_LOG_LEVEL=info
+# Bounded restart policy: systemd owns supervision and backoff.
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=15
+# Owner-only files (identity, received data, socket directory).
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=yes
+
+[Install]
+WantedBy=default.target

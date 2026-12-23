@@ -1,11 +1,28 @@
 #!/usr/bin/env bun
-import { isAbsolute } from "node:path";
+import { join, isAbsolute } from "node:path";
+import { statSync } from "node:fs";
 import { parseArgs } from "node:util";
-import { PROTOCOL_VERSION } from "@hyprlink/protocol";
+import {
+  PROTOCOL_VERSION,
+  type LocalSendSetDefaultPeerResult,
+  type SettingsView,
+} from "@hyprlink/protocol";
 import { detectCapabilities } from "./capabilities.ts";
-import { ConfigError, loadConfig } from "./config/index.ts";
+import {
+  ConfigError,
+  loadConfig,
+  saveConfig,
+  type DaemonConfig,
+} from "./config/index.ts";
+import { applySettingsUpdate, setDefaultPeerInConfig, settingsView } from "./settings/view.ts";
 import { DaemonIpcServer } from "./ipc/daemon-server.ts";
 import { EngineClient } from "./ipc/engine-client.ts";
+import { RequestError } from "./ipc/errors.ts";
+import { LocalSendService } from "./localsend/service.ts";
+import { LocalSendState } from "./localsend/state.ts";
+import { ArtifactRegistry } from "./quick-share/artifacts.ts";
+import { waylandClipboardRunner } from "./quick-share/clipboard.ts";
+import { QuickShareService } from "./quick-share/service.ts";
 import { detectSession } from "./session.ts";
 import { Logger, parseLogLevel } from "./util/log.ts";
 import {
@@ -102,9 +119,9 @@ export async function runDaemon(args: string[]): Promise<number> {
   }
 
   const configPath = options.config ?? paths.configFile;
-  let loadedConfig;
+  let config: DaemonConfig;
   try {
-    loadedConfig = loadConfig(configPath);
+    config = loadConfig(configPath).config;
   } catch (error) {
     if (error instanceof ConfigError) {
       logger.error("configuration error", { error: error.message, path: configPath });
@@ -112,44 +129,237 @@ export async function runDaemon(args: string[]): Promise<number> {
     }
     throw error;
   }
-  logger.info("configuration loaded", { path: loadedConfig.path, source: loadedConfig.source });
+  logger.info("configuration loaded", { path: configPath });
 
   ensurePrivateDir(paths.runtimeDir);
+  ensurePrivateDir(paths.shareDir);
+  ensurePrivateDir(paths.dataDir);
   const session = detectSession();
   const capabilities = detectCapabilities();
   if (!session.hyprland) {
     logger.warn("Hyprland session not detected; desktop features will be unavailable");
   }
 
+  const databasePath = join(paths.dataDir, "hyprlink.sqlite");
+  const artifacts = ArtifactRegistry.open(databasePath, { ownedRoot: paths.shareDir });
+  artifacts.prune();
+
   const engineSocketPath = options.engineSocket ?? paths.engineSocket;
-  const engine = new EngineClient({ socketPath: engineSocketPath, logger: logger.child("engine") });
-  engine.start();
+  const engineClient = new EngineClient({
+    socketPath: engineSocketPath,
+    logger: logger.child("engine"),
+  });
+  const state = new LocalSendState(engineClient.health);
+
+  let server: DaemonIpcServer | undefined;
+  // Assigned before any event can be published (localsend.start() runs after).
+  let quickShare: QuickShareService;
+
+  const publish = (event: string, data: Record<string, unknown>): void => {
+    if (
+      event === "localsend.transfer.completed" ||
+      event === "localsend.transfer.failed" ||
+      event === "localsend.transfer.cancelled"
+    ) {
+      const transferId = (data as { transferId?: unknown }).transferId;
+      if (typeof transferId === "string") quickShare.onTransferTerminal(transferId);
+    }
+    server?.broadcast(event, data);
+  };
+
+  /** With no desktop UI connected, offers must not sit unanswered. */
+  const enforceApprovalSurface = (): void => {
+    if (server !== undefined && server.desktopUiClients === 0) {
+      void localsend
+        .declineAllPending("no desktop approval surface")
+        .catch((error: unknown) =>
+          logger.warn("could not decline pending offers", { error: String(error) }),
+        );
+    }
+  };
+
+  const localsend = new LocalSendService({
+    client: engineClient,
+    state,
+    logger: logger.child("localsend"),
+    settings: () => config,
+    shareRoots: () => quickShare.approvedRoots(),
+    onEvent: (event, data) => {
+      publish(event, data);
+      if (event === "localsend.incoming.request" || event === "state.snapshot") {
+        enforceApprovalSurface();
+      }
+    },
+  });
+
+  quickShare = new QuickShareService({
+    config: () => config,
+    paths,
+    artifacts,
+    localsend,
+    clipboardRunner: () => waylandClipboardRunner(),
+  });
+
+  const updateSettings = async (
+    patch: Parameters<typeof applySettingsUpdate>[1],
+  ): Promise<SettingsView> => {
+    for (const [label, value] of [
+      ["screenshot folder", patch.share?.screenshotDirectory],
+      ["downloads folder", patch.share?.downloadsDirectory],
+    ] as const) {
+      if (value === undefined || value === "") continue;
+      let valid = false;
+      try {
+        valid = statSync(value).isDirectory();
+      } catch {
+        valid = false;
+      }
+      if (!valid) {
+        throw new RequestError("BAD_REQUEST", `the ${label} does not exist or is not a directory`);
+      }
+    }
+    const previous = config;
+    const next = applySettingsUpdate(config, patch);
+    saveConfig(configPath, next);
+    config = next;
+    if (next.share.downloads_directory !== previous.share.downloads_directory) {
+      // Existing download artifact ids must not survive a root change.
+      artifacts.expireSource("download");
+    }
+    try {
+      await localsend.applySettings();
+    } catch (error) {
+      // Saved locally; the engine applies it when it reconnects.
+      logger.warn("settings saved but the engine is unavailable", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+    return settingsView(config, state.statusResult().status);
+  };
+
+  const setDefaultPeer = async (fingerprint: string): Promise<LocalSendSetDefaultPeerResult> => {
+    const normalized = fingerprint.toUpperCase();
+    if (normalized !== "") {
+      const device = state.deviceByFingerprint(normalized);
+      if (device === null) {
+        throw new RequestError("PEER_UNAVAILABLE", "the device is not currently discovered");
+      }
+      if (!device.verified) {
+        throw new RequestError(
+          "PEER_UNVERIFIED",
+          "the device fingerprint was not verified over TLS",
+        );
+      }
+      const paired = await localsend.listPaired();
+      if (!paired.devices.some((entry) => entry.fingerprint.toUpperCase() === normalized)) {
+        throw new RequestError("PEER_UNAVAILABLE", "the device is not paired");
+      }
+    }
+    const next = setDefaultPeerInConfig(config, normalized);
+    saveConfig(configPath, next);
+    config = next;
+    return { fingerprint: config.share.default_recipient_fingerprint };
+  };
+
+  const forgetDevice = async (fingerprint: string): Promise<{ removed: boolean }> => {
+    const result = await localsend.forgetDevice(fingerprint);
+    if (
+      result.removed &&
+      config.share.default_recipient_fingerprint.toUpperCase() === fingerprint.toUpperCase()
+    ) {
+      const next = setDefaultPeerInConfig(config, "");
+      saveConfig(configPath, next);
+      config = next;
+    }
+    return result;
+  };
+
+  const openReceiveFolder = async (): Promise<{ opened: boolean; path: string }> => {
+    const status = state.statusResult().status;
+    const path = status?.receiveDir ?? config.localsend.receive_directory;
+    if (path === null || path === "") {
+      throw new RequestError(
+        "ENGINE_UNAVAILABLE",
+        "the receive folder is unknown while the engine is disconnected",
+      );
+    }
+    if (!isAbsolute(path) || path.includes("\0")) {
+      throw new RequestError("BAD_REQUEST", "the receive folder is not a valid absolute path");
+    }
+    if (Bun.which("xdg-open") === null) {
+      throw new RequestError("UNAVAILABLE", "xdg-open is not installed");
+    }
+    Bun.spawn({
+      cmd: ["xdg-open", path],
+      stdin: "ignore",
+      stdout: "ignore",
+      stderr: "ignore",
+    }).unref();
+    return { opened: true, path };
+  };
 
   const socketPath = options.socket ?? paths.daemonSocket;
   const startedAt = Date.now();
-  const server = new DaemonIpcServer({
+  server = new DaemonIpcServer({
     socketPath,
     logger: logger.child("ipc"),
-    status: () => ({
-      daemonVersion: DAEMON_VERSION,
-      protocolVersion: PROTOCOL_VERSION,
-      pid: process.pid,
-      uptimeMs: Date.now() - startedAt,
-      socketPath,
-      session,
-      engine: engine.health,
-    }),
-    capabilities: () => capabilities,
-    engineStatus: () => ({ health: engine.health, status: engine.status }),
+    handlers: {
+      status: () => ({
+        daemonVersion: DAEMON_VERSION,
+        protocolVersion: PROTOCOL_VERSION,
+        pid: process.pid,
+        uptimeMs: Date.now() - startedAt,
+        socketPath,
+        session,
+        engine: engineClient.health,
+      }),
+      capabilities: () => capabilities,
+      engineStatus: () => ({ health: engineClient.health, status: engineClient.status }),
+      localsend: {
+        getSnapshot: () => state.snapshot(),
+        getStatus: () => state.statusResult(),
+        listDevices: () => state.devicesResult(),
+        refreshDiscovery: () => localsend.refreshDiscovery(),
+        discover: (params) => localsend.discover(params.host, params.port),
+        listIncoming: () => state.incomingResult(),
+        decideIncoming: (params) =>
+          localsend.decideIncoming({
+            requestId: params.requestId,
+            accept: params.accept,
+            ...(params.fileIds === undefined ? {} : { fileIds: params.fileIds }),
+          }),
+        sendSelectedFiles: (params, requestId) =>
+          localsend.sendSelectedFiles({ target: params.target, paths: params.paths }, requestId),
+        cancelTransfer: (transferId) => localsend.cancelTransfer(transferId),
+        listTransfers: () => state.transfersResult(),
+        listPaired: () => localsend.listPaired(),
+        pairDevice: (fingerprint) => localsend.pairDevice(fingerprint),
+        forgetDevice,
+        openReceiveFolder,
+        setDefaultPeer,
+        listQuickShareArtifacts: () => quickShare.listArtifacts(),
+        quickShareArtifact: (artifactId, requestId) =>
+          quickShare.artifact(artifactId, requestId),
+        quickShareClipboard: (requestId) => quickShare.clipboard(requestId),
+        quickShareRecent: (source, requestId) => quickShare.recent(source, requestId),
+      },
+      settings: {
+        get: () => settingsView(config, state.statusResult().status),
+        update: updateSettings,
+      },
+    },
+    onDesktopUiClientsChanged: (count) => {
+      if (count === 0) enforceApprovalSurface();
+    },
   });
+
   try {
     await server.start();
   } catch (error) {
-    // A failed bind must not leave the engine's reconnect timer keeping the
-    // process alive.
-    engine.stop();
+    artifacts.close();
     throw error;
   }
+  localsend.start();
 
   logger.info("hyprlinkd started", {
     version: DAEMON_VERSION,
@@ -173,8 +383,9 @@ export async function runDaemon(args: string[]): Promise<number> {
   });
 
   await shutdown;
-  engine.stop();
+  localsend.stop();
   await server.stop();
+  artifacts.close();
   logger.info("hyprlinkd stopped");
   return 0;
 }

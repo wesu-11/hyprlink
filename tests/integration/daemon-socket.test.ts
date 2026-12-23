@@ -78,7 +78,14 @@ describe("hyprlinkd end-to-end", () => {
         ],
         // The test owns its runtime directory; do not rely on an ambient
         // XDG_RUNTIME_DIR (a clean CI runner has none).
-        env: { ...process.env, XDG_RUNTIME_DIR: runtime, XDG_CONFIG_HOME: join(dir, "config") },
+        env: {
+          ...process.env,
+          XDG_RUNTIME_DIR: runtime,
+          XDG_CONFIG_HOME: join(dir, "config"),
+          XDG_DATA_HOME: join(dir, "data"),
+          XDG_CACHE_HOME: join(dir, "cache"),
+          XDG_STATE_HOME: join(dir, "state"),
+        },
         stdout: "pipe",
         stderr: "pipe",
       });

@@ -23,6 +23,15 @@ export class EngineUnavailableError extends Error {
   }
 }
 
+/** One validated envelope-level event from the engine. */
+export interface EngineClientEvent {
+  name: string;
+  data: Record<string, unknown>;
+}
+
+export type EngineEventListener = (event: EngineClientEvent) => void;
+export type EngineConnectionListener = (health: EngineHealth) => void;
+
 export interface EngineClientOptions {
   socketPath: string;
   logger: Logger;
@@ -38,6 +47,7 @@ interface PendingRequest {
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
   timer: ReturnType<typeof setTimeout>;
+  promise: Promise<unknown>;
 }
 
 /**
@@ -58,6 +68,8 @@ export class EngineClient {
   readonly #now: () => number;
 
   readonly #pending = new Map<string, PendingRequest>();
+  readonly #eventListeners = new Set<EngineEventListener>();
+  readonly #connectionListeners = new Set<EngineConnectionListener>();
 
   #health: EngineHealth;
   #lastStatus: EngineStatusResult | null = null;
@@ -83,6 +95,18 @@ export class EngineClient {
 
   get health(): EngineHealth {
     return { ...this.#health };
+  }
+
+  /** Subscribes to engine events. Returns an unsubscribe function. */
+  onEvent(listener: EngineEventListener): () => void {
+    this.#eventListeners.add(listener);
+    return () => this.#eventListeners.delete(listener);
+  }
+
+  /** Subscribes to engine link state changes. Returns an unsubscribe function. */
+  onConnectionChange(listener: EngineConnectionListener): () => void {
+    this.#connectionListeners.add(listener);
+    return () => this.#connectionListeners.delete(listener);
   }
 
   start(): void {
@@ -115,6 +139,22 @@ export class EngineClient {
       return Promise.reject(new EngineUnavailableError());
     }
     return this.#dispatch(method, params, this.#requestTimeoutMs) as Promise<T>;
+  }
+
+  /**
+   * Like {@link request}, but with an explicit request id so a retry after a
+   * link failure maps onto the engine's idempotency cache instead of starting
+   * the operation twice.
+   */
+  requestWithId<T = unknown>(
+    id: string,
+    method: string,
+    params: Record<string, unknown> = {},
+  ): Promise<T> {
+    if (this.#health.state !== "connected") {
+      return Promise.reject(new EngineUnavailableError());
+    }
+    return this.#dispatch(method, params, this.#requestTimeoutMs, id) as Promise<T>;
   }
 
   /** Last known engine status, or null while unavailable. */
@@ -201,25 +241,41 @@ export class EngineClient {
     method: string,
     params: Record<string, unknown>,
     timeoutMs: number,
+    requestId?: string,
   ): Promise<unknown> {
     const socket = this.#socket;
     if (socket === undefined) {
       return Promise.reject(new EngineUnavailableError());
     }
-    const id = `daemon-${process.pid}-${++this.#requestCounter}`;
+    const id = requestId ?? `daemon-${process.pid}-${++this.#requestCounter}`;
+    const existing = this.#pending.get(id);
+    if (existing !== undefined) {
+      // Same id = same logical operation (ids are derived from the payload).
+      return existing.promise;
+    }
     const frame = encodeEnvelope(makeRequest(id, method, params));
-    return new Promise<unknown>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        this.#pending.delete(id);
-        reject(new EngineUnavailableError(`engine request timed out: ${method}`));
-      }, timeoutMs);
-      this.#pending.set(id, { resolve, reject, timer });
-      if (socket.write(frame) < 0) {
-        this.#pending.delete(id);
-        clearTimeout(timer);
-        reject(new EngineUnavailableError("engine socket is closed"));
-      }
+    let resolveRequest!: (value: unknown) => void;
+    let rejectRequest!: (error: Error) => void;
+    const promise = new Promise<unknown>((resolve, reject) => {
+      resolveRequest = resolve;
+      rejectRequest = reject;
     });
+    const timer = setTimeout(() => {
+      this.#pending.delete(id);
+      rejectRequest(new EngineUnavailableError(`engine request timed out: ${method}`));
+    }, timeoutMs);
+    this.#pending.set(id, {
+      resolve: resolveRequest,
+      reject: rejectRequest,
+      timer,
+      promise,
+    });
+    if (socket.write(frame) < 0) {
+      this.#pending.delete(id);
+      clearTimeout(timer);
+      rejectRequest(new EngineUnavailableError("engine socket is closed"));
+    }
+    return promise;
   }
 
   #onData(generation: number, data: Buffer): void {
@@ -264,25 +320,37 @@ export class EngineClient {
   }
 
   #onEvent(event: string, data: Record<string, unknown>): void {
-    if (event !== EngineEvents.Hello) return;
-    const parsed = EngineHelloEventSchema.safeParse(data);
-    if (!parsed.success) {
-      this.#recordProtocolError(new EngineUnavailableError("invalid engine.hello event"));
+    if (event === EngineEvents.Hello) {
+      const parsed = EngineHelloEventSchema.safeParse(data);
+      if (!parsed.success) {
+        this.#recordProtocolError(new EngineUnavailableError("invalid engine.hello event"));
+        return;
+      }
+      if (parsed.data.protocolVersion !== PROTOCOL_VERSION) {
+        this.#recordProtocolError(
+          new EngineUnavailableError(
+            `engine speaks IPC protocol v${parsed.data.protocolVersion}, daemon requires v${PROTOCOL_VERSION}`,
+          ),
+        );
+        return;
+      }
+      this.#setHealth((current) => ({
+        ...current,
+        engineVersion: parsed.data.engineVersion,
+        protocolVersion: parsed.data.protocolVersion,
+      }));
       return;
     }
-    if (parsed.data.protocolVersion !== PROTOCOL_VERSION) {
-      this.#recordProtocolError(
-        new EngineUnavailableError(
-          `engine speaks IPC protocol v${parsed.data.protocolVersion}, daemon requires v${PROTOCOL_VERSION}`,
-        ),
-      );
-      return;
+    for (const listener of this.#eventListeners) {
+      try {
+        listener({ name: event, data });
+      } catch (error) {
+        this.#logger.error("engine event listener failed", {
+          event,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
     }
-    this.#setHealth((current) => ({
-      ...current,
-      engineVersion: parsed.data.engineVersion,
-      protocolVersion: parsed.data.protocolVersion,
-    }));
   }
 
   #onResponse(id: string, ok: boolean, payload: unknown): void {
@@ -351,6 +419,18 @@ export class EngineClient {
   }
 
   #setHealth(updater: (current: EngineHealth) => EngineHealth): void {
+    const previousState = this.#health.state;
     this.#health = EngineHealthSchema.parse(updater(this.#health));
+    if (this.#health.state !== previousState) {
+      for (const listener of this.#connectionListeners) {
+        try {
+          listener({ ...this.#health });
+        } catch (error) {
+          this.#logger.error("engine connection listener failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+    }
   }
 }

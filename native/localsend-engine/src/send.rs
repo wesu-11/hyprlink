@@ -30,7 +30,8 @@ use crate::config::LocalSendSettings;
 use crate::discovery::{sanitize_display, DiscoveryService};
 use crate::events::{emit, EventSink};
 use crate::identity::LocalSendIdentity;
-use crate::safe_fs::{self, OpenedFile};
+use crate::pairing::PairedDevices;
+use crate::safe_fs::{self, ApprovedRoots, OpenedFile, PathError};
 use crate::transfer::{
     TransferDirection, TransferFile, TransferPeer, TransferRecord, TransferRegistry, TransferState,
 };
@@ -49,6 +50,10 @@ pub struct SendTargetParams {
     pub host: Option<String>,
     #[serde(default)]
     pub port: Option<u16>,
+    /// Refuse unless the target is an explicitly paired, TLS-verified peer.
+    /// Quick-share sends set this; a manual address can never satisfy it.
+    #[serde(default)]
+    pub require_paired: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -75,6 +80,8 @@ struct Inner {
     discovery: Arc<DiscoveryService>,
     identity: LocalSendIdentity,
     http_port: Arc<AtomicU16>,
+    pairing: Arc<Mutex<PairedDevices>>,
+    share_roots: Arc<Mutex<ApprovedRoots>>,
     controls: Mutex<std::collections::HashMap<String, SendControl>>,
 }
 
@@ -90,6 +97,7 @@ pub struct SendDeps {
     pub discovery: Arc<DiscoveryService>,
     pub identity: LocalSendIdentity,
     pub http_port: Arc<AtomicU16>,
+    pub pairing: Arc<Mutex<PairedDevices>>,
 }
 
 struct SendFile {
@@ -109,13 +117,15 @@ impl SendService {
                 discovery: deps.discovery,
                 identity: deps.identity,
                 http_port: deps.http_port,
+                pairing: deps.pairing,
+                share_roots: Arc::new(Mutex::new(ApprovedRoots::default())),
                 controls: Mutex::new(std::collections::HashMap::new()),
             }),
         }
     }
 
-    /// Starts a transfer and returns its id immediately. Progress and the
-    /// final result are published as engine events.
+    /// Starts a transfer of selected files/directories and returns its id
+    /// immediately. Progress and the final result are published as events.
     pub async fn send_files(
         &self,
         target: SendTargetParams,
@@ -125,12 +135,69 @@ impl SendService {
             return Err("no files selected".to_string());
         }
         let resolved = self.resolve_target(target).await?;
-
         let opened = tokio::task::spawn_blocking(move || safe_fs::collect_send_paths(&paths))
             .await
-            .map_err(|error| format!("file collection failed: {error}"))?
-            .map_err(|error| format!("could not open the selected files: {error}"))?;
-        let (opened, skipped) = opened;
+            .map_err(|error| format!("file collection failed: {error}"))?;
+        self.start_transfer(resolved, opened)
+    }
+
+    /// Sends one quick-share artifact. The path must be inside an approved
+    /// root; it is opened once under `openat2` and streamed from that handle.
+    pub async fn send_artifact(
+        &self,
+        path: PathBuf,
+        target: SendTargetParams,
+    ) -> Result<String, String> {
+        let resolved = self.resolve_target(target).await?;
+        let roots = self.inner.share_roots.clone();
+        let opened = tokio::task::spawn_blocking(move || {
+            let roots = roots.lock().unwrap();
+            roots.open_file(&path)
+        })
+        .await
+        .map_err(|error| format!("artifact open failed: {error}"))?
+        .map(|file| (vec![file], Vec::new()));
+        self.start_transfer(resolved, opened)
+    }
+
+    /// Sends files the user copied to the clipboard (`text/uri-list`). These
+    /// are not artifacts: each path is opened from `/` with no symlink
+    /// traversal and must be a regular file.
+    pub async fn send_clipboard_files(
+        &self,
+        paths: Vec<PathBuf>,
+        target: SendTargetParams,
+    ) -> Result<String, String> {
+        if paths.is_empty() {
+            return Err("no clipboard files".to_string());
+        }
+        let resolved = self.resolve_target(target).await?;
+        let opened = tokio::task::spawn_blocking(move || safe_fs::collect_clipboard_files(&paths))
+            .await
+            .map_err(|error| format!("clipboard file collection failed: {error}"))?;
+        self.start_transfer(resolved, opened)
+    }
+
+    /// Replaces the approved quick-share roots. Returns how many distinct
+    /// roots are active.
+    pub fn set_share_roots(&self, roots: &[PathBuf]) -> Result<usize, String> {
+        let approved = ApprovedRoots::new(roots).map_err(|error| error.to_string())?;
+        let count = approved.roots().len();
+        *self.inner.share_roots.lock().unwrap() = approved;
+        Ok(count)
+    }
+
+    pub fn share_root_count(&self) -> usize {
+        self.inner.share_roots.lock().unwrap().roots().len()
+    }
+
+    fn start_transfer(
+        &self,
+        resolved: ResolvedTarget,
+        opened: Result<safe_fs::SendCollection, PathError>,
+    ) -> Result<String, String> {
+        let (opened, skipped) =
+            opened.map_err(|error| format!("could not open the selected files: {error}"))?;
         for (path, reason) in &skipped {
             tracing::warn!(path = %path.display(), %reason, "skipping unsafe file");
         }
@@ -222,6 +289,14 @@ impl SendService {
                     .discovery
                     .device_by_fingerprint(fingerprint)
                     .ok_or_else(|| format!("unknown or expired LocalSend device {fingerprint}"))?;
+                // Reachability is not trust: the device must have been reached
+                // over TLS *and* its fingerprint must be explicitly trusted.
+                if !stored.verified {
+                    return Err(
+                        "the LocalSend device is not TLS-verified; refusing to send".to_string()
+                    );
+                }
+                ensure_trusted(&self.inner.pairing.lock().unwrap(), fingerprint)?;
                 let channel = DiscoveryService::https_channel(&stored)
                     .ok_or_else(|| "device has no HTTPS channel (HTTPS is required)".to_string())?;
                 if channel.protocol != ProtocolType::Https {
@@ -232,11 +307,28 @@ impl SendService {
                     alias: sanitize_display(&stored.device.alias),
                     host: channel.host,
                     port: channel.port,
-                    verified_tls: stored.verified,
+                    verified_tls: true,
                 })
             }
             (None, Some(host), Some(port)) => {
+                if target.require_paired {
+                    return Err(
+                        "quick-share needs a paired LocalSend device; a manual address is not a paired identity"
+                            .to_string(),
+                    );
+                }
                 let view = self.inner.discovery.discover_manual(host, *port).await?;
+                // A manual address follows exactly the same rules: the probe
+                // must have confirmed an HTTPS identity, and that identity
+                // must already be trusted. A successful unpinned probe is not
+                // an approval.
+                if !view.verified {
+                    return Err(
+                        "the device at the manual address is not TLS-verified; refusing to send"
+                            .to_string(),
+                    );
+                }
+                ensure_trusted(&self.inner.pairing.lock().unwrap(), &view.fingerprint)?;
                 let channel = view
                     .channels
                     .iter()
@@ -247,7 +339,6 @@ impl SendService {
                     alias: view.alias,
                     host: channel.host.clone(),
                     port: channel.port,
-                    // A manual address is a TOFU probe, not a paired identity.
                     verified_tls: true,
                 })
             }
@@ -290,14 +381,17 @@ impl SendService {
         mut files: Vec<SendFile>,
         control: &SendControl,
     ) -> Result<(), SendFailure> {
-        let fingerprint = match target.verified_tls {
-            true => Some(target.fingerprint.clone()),
-            false => None,
-        };
+        // Always pin the peer certificate to the verified fingerprint; there
+        // is no unpinned fallback. resolve_target refuses unverified targets.
+        if !target.verified_tls {
+            return Err(SendFailure::Failed(
+                "the peer is not TLS-verified; refusing to send".to_string(),
+            ));
+        }
         let client = LsHttpClientV2::try_new(
             self.inner.identity.key_pem(),
             self.inner.identity.cert_pem(),
-            fingerprint,
+            Some(target.fingerprint.clone()),
             None,
         )
         .map_err(|error| SendFailure::Failed(format!("could not create TLS client: {error}")))?;
@@ -642,6 +736,22 @@ enum SendFailure {
     Failed(String),
 }
 
+/// Outgoing sends require an explicitly trusted identity.
+///
+/// Trust is the persistent pairing record keyed by the exact TLS certificate
+/// fingerprint. Reachability, an alias, an announcement or an IP address never
+/// establishes it, and a successful unpinned probe is not an approval.
+fn ensure_trusted(pairing: &PairedDevices, fingerprint: &str) -> Result<(), String> {
+    if pairing.contains(fingerprint) {
+        Ok(())
+    } else {
+        Err(format!(
+            "the LocalSend device {} is not trusted; confirm its fingerprint in HyprLink first",
+            sanitize_display(fingerprint)
+        ))
+    }
+}
+
 /// Streams `reader` into `tx`, enforcing the declared size.
 ///
 /// On any read error, early EOF or size change, the failure is recorded and
@@ -873,5 +983,22 @@ mod tests {
         assert_eq!(file_type_for("note.TXT"), "text/plain");
         assert_eq!(file_type_for("archive.unknown"), "application/octet-stream");
         assert_eq!(file_type_for("noext"), "application/octet-stream");
+    }
+
+    #[test]
+    fn trust_requires_the_exact_normalized_fingerprint() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut pairing = PairedDevices::load(dir.path()).unwrap();
+        let trusted = "ab".repeat(32);
+        pairing
+            .insert(trusted.clone(), "Phone".to_string(), vec![])
+            .unwrap();
+
+        // Exact fingerprint, any case.
+        assert!(ensure_trusted(&pairing, &trusted).is_ok());
+        assert!(ensure_trusted(&pairing, &trusted.to_uppercase()).is_ok());
+        // A different identity never inherits the trust.
+        assert!(ensure_trusted(&pairing, &"cd".repeat(32)).is_err());
+        assert!(ensure_trusted(&pairing, "").is_err());
     }
 }

@@ -25,7 +25,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, Notify};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
-use crate::config::EngineConfig;
+use crate::config::{EngineConfig, LocalSendSettings};
 use crate::discovery::{DiscoveryService, UnconfirmedView};
 use crate::events::{channel, emit, EngineEvent, EventSink};
 use crate::idempotency::{canonical_json, Begin, Cache};
@@ -75,6 +75,8 @@ impl ListenerStatus {
 /// Everything the IPC handlers, receive path and send path share.
 pub struct Shared {
     pub config: EngineConfig,
+    /// Runtime-mutable LocalSend settings, shared with the receive path.
+    pub settings: Arc<Mutex<LocalSendSettings>>,
     pub mode: ApprovalMode,
     pub started_at: Instant,
     pub socket_path: PathBuf,
@@ -124,6 +126,7 @@ impl Shared {
     /// Sanitized engine status. Contains no secrets and no raw peer paths.
     pub fn status(&self) -> Value {
         let listener = self.listener_status();
+        let settings = self.settings.lock().unwrap().clone();
         let multicast_error = self.discovery.multicast_error();
         let device_count = self.discovery.devices().len();
         let unconfirmed_count = self.discovery.unconfirmed().len();
@@ -131,10 +134,10 @@ impl Shared {
         let transfer_count = self.transfers.list().len();
         let paired_device_count = self.pairing.lock().unwrap().len();
         json!({
-            "alias": self.config.localsend.alias,
+            "alias": settings.alias,
             "fingerprint": self.identity.fingerprint(),
             "port": self.http_port.load(Ordering::SeqCst),
-            "receiveDir": self.config.localsend.receive_dir.display().to_string(),
+            "receiveDir": settings.receive_dir.display().to_string(),
             "approvalMode": match self.mode {
                 ApprovalMode::Service => "service",
                 ApprovalMode::Harness => "harness",
@@ -155,6 +158,9 @@ impl Shared {
             },
             "transferCount": transfer_count,
             "pairedDeviceCount": paired_device_count,
+            "autoAcceptPaired": settings.auto_accept_paired,
+            "offerTimeoutSecs": settings.offer_timeout.as_secs(),
+            "shareRootCount": self.send.share_root_count(),
         })
     }
 
@@ -243,8 +249,12 @@ impl Engine {
             DiscoveryService::start(&identity, &settings, bound_port, events.clone()).await?,
         );
 
+        // Runtime-mutable LocalSend settings (receive folder, auto-accept,
+        // offer timeout) are shared by the IPC handlers and the receive path.
+        let runtime_settings = Arc::new(Mutex::new(settings.clone()));
+
         let receive = Arc::new(ReceiveService::new(ReceiveDeps {
-            settings: settings.clone(),
+            settings: runtime_settings.clone(),
             mode: self.mode,
             events: events.clone(),
             transfers: transfers.clone(),
@@ -255,16 +265,18 @@ impl Engine {
             identity: identity.clone(),
         }));
         let send = SendService::new(SendDeps {
-            settings: settings.clone(),
+            settings,
             events: events.clone(),
             transfers: transfers.clone(),
             discovery: discovery.clone(),
             identity: identity.clone(),
             http_port: http_port.clone(),
+            pairing: pairing.clone(),
         });
 
         let shared = Arc::new(Shared {
             config: self.config.clone(),
+            settings: runtime_settings,
             mode: self.mode,
             started_at: self.started_at,
             socket_path: self.config.socket_path.clone(),
@@ -923,6 +935,51 @@ struct FingerprintParams {
     fingerprint: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UpdateSettingsParams {
+    #[serde(default)]
+    receive_dir: Option<String>,
+    #[serde(default)]
+    reset_receive_dir: bool,
+    #[serde(default)]
+    auto_accept_paired: Option<bool>,
+    #[serde(default)]
+    offer_timeout_secs: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ShareRootsParams {
+    roots: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ArtifactSendParams {
+    artifact_id: String,
+    path: String,
+    target: SendTargetParams,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ClipboardSendParams {
+    paths: Vec<String>,
+    target: SendTargetParams,
+}
+
+/// One state-changing send, executed at most once per request id.
+enum SendOperation {
+    Paths(SendParams),
+    Artifact(ArtifactSendParams),
+    Clipboard(ClipboardSendParams),
+}
+
+/// Upper bound on paths in one send request (mirrors the daemon's limit).
+const MAX_SEND_PATHS: usize = 1000;
+const MAX_ARTIFACT_ID_LENGTH: usize = 128;
+
 fn no_params(params: &Value) -> Result<(), String> {
     match params.as_object() {
         Some(object) if object.is_empty() => Ok(()),
@@ -938,7 +995,7 @@ fn to_value<T: serde::Serialize>(value: T) -> Value {
     serde_json::to_value(value).unwrap_or(Value::Null)
 }
 
-/// Runs `localsend.send` at most once per request id.
+/// Runs a state-changing send at most once per request id.
 ///
 /// The execution is detached from the connection: if the connection is lost
 /// before the response is written, the operation still finishes and a retry
@@ -947,11 +1004,12 @@ fn to_value<T: serde::Serialize>(value: T) -> Value {
 async fn dispatch_idempotent_send(
     shared: &Arc<Shared>,
     id: String,
-    params: SendParams,
+    method: &'static str,
+    operation: SendOperation,
     raw_params: &Value,
 ) -> Response {
     let payload = canonical_json(raw_params);
-    match shared.idempotency.begin(&id, "localsend.send", &payload) {
+    match shared.idempotency.begin(&id, method, &payload) {
         Begin::Cached(response) => response,
         Begin::Conflict => Response::error(
             id,
@@ -970,7 +1028,7 @@ async fn dispatch_idempotent_send(
             let shared = shared.clone();
             let request_id = id.clone();
             tokio::spawn(async move {
-                let response = perform_send(&shared, &request_id, params).await;
+                let response = perform_send(&shared, &request_id, operation).await;
                 permit.complete(response);
             });
             match result.await {
@@ -985,9 +1043,24 @@ async fn dispatch_idempotent_send(
     }
 }
 
-async fn perform_send(shared: &Shared, id: &str, params: SendParams) -> Response {
-    let paths: Vec<PathBuf> = params.paths.into_iter().map(PathBuf::from).collect();
-    match shared.send.send_files(params.target, paths).await {
+async fn perform_send(shared: &Shared, id: &str, operation: SendOperation) -> Response {
+    let result = match operation {
+        SendOperation::Paths(params) => {
+            let paths: Vec<PathBuf> = params.paths.into_iter().map(PathBuf::from).collect();
+            shared.send.send_files(params.target, paths).await
+        }
+        SendOperation::Artifact(params) => {
+            shared
+                .send
+                .send_artifact(PathBuf::from(params.path), params.target)
+                .await
+        }
+        SendOperation::Clipboard(params) => {
+            let paths: Vec<PathBuf> = params.paths.into_iter().map(PathBuf::from).collect();
+            shared.send.send_clipboard_files(paths, params.target).await
+        }
+    };
+    match result {
         Ok(transfer_id) => Response::success(id, json!({ "transferId": transfer_id })),
         Err(message) => Response::error(id, "LOCALSEND_ERROR", message),
     }
@@ -1109,7 +1182,146 @@ async fn dispatch(shared: &Arc<Shared>, request: &Request) -> Response {
             if params.paths.is_empty() {
                 return bad_request("paths must not be empty".to_string());
             }
-            dispatch_idempotent_send(shared, id, params, &request.params).await
+            if params.paths.len() > MAX_SEND_PATHS {
+                return bad_request(format!("at most {MAX_SEND_PATHS} paths are allowed"));
+            }
+            dispatch_idempotent_send(
+                shared,
+                id,
+                "localsend.send",
+                SendOperation::Paths(params),
+                &request.params,
+            )
+            .await
+        }
+        "localsend.sendArtifact" => {
+            let params: ArtifactSendParams = match parse_params(&request.params) {
+                Ok(params) => params,
+                Err(message) => return bad_request(message),
+            };
+            if params.artifact_id.is_empty()
+                || params.artifact_id.len() > MAX_ARTIFACT_ID_LENGTH
+                || params.artifact_id.chars().any(char::is_control)
+            {
+                return bad_request("artifact id is invalid".to_string());
+            }
+            if !Path::new(&params.path).is_absolute() {
+                return bad_request("path must be absolute".to_string());
+            }
+            dispatch_idempotent_send(
+                shared,
+                id,
+                "localsend.sendArtifact",
+                SendOperation::Artifact(params),
+                &request.params,
+            )
+            .await
+        }
+        "localsend.sendClipboardFiles" => {
+            let params: ClipboardSendParams = match parse_params(&request.params) {
+                Ok(params) => params,
+                Err(message) => return bad_request(message),
+            };
+            if params.paths.is_empty() {
+                return bad_request("paths must not be empty".to_string());
+            }
+            if params.paths.len() > MAX_SEND_PATHS {
+                return bad_request(format!("at most {MAX_SEND_PATHS} paths are allowed"));
+            }
+            dispatch_idempotent_send(
+                shared,
+                id,
+                "localsend.sendClipboardFiles",
+                SendOperation::Clipboard(params),
+                &request.params,
+            )
+            .await
+        }
+        "localsend.setShareRoots" => {
+            let params: ShareRootsParams = match parse_params(&request.params) {
+                Ok(params) => params,
+                Err(message) => return bad_request(message),
+            };
+            if params.roots.len() > crate::safe_fs::MAX_APPROVED_ROOTS {
+                return bad_request("too many share roots".to_string());
+            }
+            let roots: Vec<PathBuf> = params.roots.into_iter().map(PathBuf::from).collect();
+            match shared.send.set_share_roots(&roots) {
+                Ok(count) => {
+                    emit(&shared.events, shared.status_event());
+                    Response::success(id, json!({ "count": count }))
+                }
+                Err(message) => Response::error(id, "LOCALSEND_ERROR", message),
+            }
+        }
+        "localsend.updateSettings" => {
+            let params: UpdateSettingsParams = match parse_params(&request.params) {
+                Ok(params) => params,
+                Err(message) => return bad_request(message),
+            };
+            let view = {
+                let mut settings = shared.settings.lock().unwrap();
+                if let Some(receive_dir) = &params.receive_dir {
+                    if receive_dir.is_empty() || receive_dir.len() > 4096 {
+                        return bad_request("receiveDir must be 1..=4096 characters".to_string());
+                    }
+                    let path = PathBuf::from(receive_dir);
+                    if !path.is_absolute() {
+                        return bad_request("receiveDir must be absolute".to_string());
+                    }
+                    if path == Path::new("/") {
+                        return bad_request("receiveDir must not be /".to_string());
+                    }
+                    if let Err(error) = prepare_receive_dir(&path) {
+                        return Response::error(
+                            id,
+                            "LOCALSEND_ERROR",
+                            format!("could not use the receive directory: {error:#}"),
+                        );
+                    }
+                    settings.receive_dir = path;
+                } else if params.reset_receive_dir {
+                    match LocalSendSettings::defaults() {
+                        Ok(defaults) => {
+                            if let Err(error) = prepare_receive_dir(&defaults.receive_dir) {
+                                return Response::error(
+                                    id,
+                                    "LOCALSEND_ERROR",
+                                    format!(
+                                        "could not use the default receive directory: {error:#}"
+                                    ),
+                                );
+                            }
+                            settings.receive_dir = defaults.receive_dir;
+                        }
+                        Err(_) => {
+                            return Response::error(
+                                id,
+                                "LOCALSEND_ERROR",
+                                "could not resolve the default receive directory",
+                            )
+                        }
+                    }
+                }
+                if let Some(auto_accept) = params.auto_accept_paired {
+                    settings.auto_accept_paired = auto_accept;
+                }
+                if let Some(seconds) = params.offer_timeout_secs {
+                    if seconds == 0 {
+                        return bad_request(
+                            "offerTimeoutSecs must be greater than zero".to_string(),
+                        );
+                    }
+                    settings.offer_timeout = Duration::from_secs(seconds);
+                }
+                json!({
+                    "receiveDir": settings.receive_dir.display().to_string(),
+                    "autoAcceptPaired": settings.auto_accept_paired,
+                    "offerTimeoutSecs": settings.offer_timeout.as_secs(),
+                })
+            };
+            emit(&shared.events, shared.status_event());
+            Response::success(id, view)
         }
         "localsend.cancelTransfer" => {
             let params: TransferIdParams = match parse_params(&request.params) {
@@ -1256,6 +1468,7 @@ pub fn prepare_receive_dir(path: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use crate::config::LocalSendSettings;
+    use localsend::http::server::PeerIp;
 
     fn settings(base: &Path) -> LocalSendSettings {
         LocalSendSettings {
@@ -1302,14 +1515,23 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let settings = settings(dir.path());
         std::fs::create_dir_all(&settings.receive_dir).unwrap();
-        let old = settings
-            .receive_dir
-            .join(format!("{}old", safe_fs::PARTIAL_PREFIX));
-        let recent = settings
-            .receive_dir
-            .join(format!("{}recent", safe_fs::PARTIAL_PREFIX));
+        let staging = || {
+            format!(
+                "{}{}-{}{}",
+                safe_fs::PARTIAL_PREFIX,
+                std::process::id(),
+                uuid::Uuid::new_v4(),
+                safe_fs::PARTIAL_SUFFIX
+            )
+        };
+        let old = settings.receive_dir.join(staging());
+        let recent = settings.receive_dir.join(staging());
         let unrelated = settings.receive_dir.join("keep.txt");
-        for path in [&old, &recent, &unrelated] {
+        // A completed file with a reserved-looking name must survive.
+        let legit = settings
+            .receive_dir
+            .join(format!("{}legit.txt", safe_fs::PARTIAL_PREFIX));
+        for path in [&old, &recent, &unrelated, &legit] {
             std::fs::write(path, b"x").unwrap();
         }
         let file = std::fs::OpenOptions::new().write(true).open(&old).unwrap();
@@ -1332,6 +1554,7 @@ mod tests {
         assert!(!old.exists(), "old orphan must be removed");
         assert!(recent.exists(), "recent partial must be protected");
         assert!(unrelated.exists(), "unrelated file must be kept");
+        assert!(legit.exists(), "completed file must be kept");
         handle.shutdown().await.unwrap();
     }
 
@@ -1475,5 +1698,330 @@ mod tests {
         .await;
         assert!(result.is_none());
         assert_eq!(statuses, 1);
+    }
+
+    #[tokio::test]
+    async fn unverified_device_cannot_receive_a_transfer() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = EngineConfig::from_values_with(
+            Path::new("/run/user/1000"),
+            None,
+            Some("warn".to_string()),
+            settings(dir.path()),
+        )
+        .unwrap();
+        let handle = Engine::new(config, ApprovalMode::Harness)
+            .start()
+            .await
+            .unwrap();
+        let shared = handle.shared();
+        let fingerprint = "D".repeat(64);
+        let info = shared.identity.register_dto("Unverified peer", 9);
+        // The peer reached us inbound, but dial-back to port 9 fails, so the
+        // core never marks it verified.
+        shared
+            .discovery
+            .observe_inbound(
+                PeerIp {
+                    ip: "127.0.0.1".parse().unwrap(),
+                    scope_id: None,
+                },
+                &fingerprint,
+                &info,
+            )
+            .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        let file = dir.path().join("payload.txt");
+        std::fs::write(&file, b"data").unwrap();
+        let error = shared
+            .send
+            .send_files(
+                SendTargetParams {
+                    fingerprint: Some(fingerprint),
+                    host: None,
+                    port: None,
+                    require_paired: false,
+                },
+                vec![file],
+            )
+            .await
+            .unwrap_err();
+        assert!(error.contains("not TLS-verified"), "{error}");
+        handle.shutdown().await.unwrap();
+    }
+
+    async fn inject_offer(
+        shared: &Arc<Shared>,
+        session: &str,
+        claimed_fingerprint: &str,
+        verified_fingerprint: Option<String>,
+    ) -> localsend::http::server::v2::PrepareUploadDecisionV2 {
+        use localsend::model::transfer::FileDto;
+
+        let (decision_tx, decision_rx) = oneshot::channel();
+        let mut files = std::collections::HashMap::new();
+        files.insert(
+            "f1".to_string(),
+            FileDto {
+                id: "f1".to_string(),
+                file_name: "note.txt".to_string(),
+                size: 4,
+                file_type: "text/plain".to_string(),
+                sha256: None,
+                preview: None,
+                metadata: None,
+            },
+        );
+        let mut info = shared.identity.register_dto("Peer", 9);
+        info.fingerprint = claimed_fingerprint.to_string();
+        shared.inject_server_event(ServerEventV2::PrepareUpload {
+            session_id: session.to_string(),
+            ip: PeerIp {
+                ip: "127.0.0.1".parse().unwrap(),
+                scope_id: None,
+            },
+            info,
+            sender_fingerprint: verified_fingerprint,
+            files,
+            decision_tx,
+        });
+        tokio::time::timeout(Duration::from_secs(5), decision_rx)
+            .await
+            .expect("decision in time")
+            .expect("decision delivered")
+    }
+
+    #[tokio::test]
+    async fn auto_accept_requires_both_pairing_and_verification() {
+        use localsend::http::server::v2::PrepareUploadDecisionV2;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = settings(dir.path());
+        settings.auto_accept_paired = true;
+        let config = EngineConfig::from_values_with(
+            Path::new("/run/user/1000"),
+            None,
+            Some("warn".to_string()),
+            settings,
+        )
+        .unwrap();
+        let handle = Engine::new(config, ApprovalMode::Service)
+            .start()
+            .await
+            .unwrap();
+        let shared = handle.shared();
+        let paired = "E".repeat(64);
+        shared
+            .pairing
+            .lock()
+            .unwrap()
+            .insert(paired.clone(), "Paired peer".to_string(), vec![])
+            .unwrap();
+
+        // The paired fingerprint is only *claimed*: no TLS verification.
+        let decision = inject_offer(&shared, "s1", &paired, None).await;
+        assert!(
+            matches!(decision, PrepareUploadDecisionV2::Decline),
+            "paired-but-unverified must not auto-accept"
+        );
+
+        // Verified over TLS, but not paired.
+        let other = "F".repeat(64);
+        let decision = inject_offer(&shared, "s2", &other, Some(other.clone())).await;
+        assert!(
+            matches!(decision, PrepareUploadDecisionV2::Decline),
+            "verified-but-unpaired must not auto-accept"
+        );
+
+        // Both conditions hold: auto-accept.
+        let decision = inject_offer(&shared, "s3", &paired, Some(paired.clone())).await;
+        assert!(
+            matches!(decision, PrepareUploadDecisionV2::Accept(_)),
+            "paired and verified must auto-accept"
+        );
+
+        handle.shutdown().await.unwrap();
+    }
+
+    fn free_port() -> u16 {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        port
+    }
+
+    async fn test_engine(dir: &Path, port: u16) -> EngineHandle {
+        let mut settings = settings(dir);
+        settings.port = port;
+        let config = EngineConfig::from_values_with(
+            Path::new("/run/user/1000"),
+            None,
+            Some("warn".to_string()),
+            settings,
+        )
+        .unwrap();
+        Engine::new(config, ApprovalMode::Harness)
+            .start()
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn verified_but_untrusted_device_cannot_receive_a_transfer() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let handle_a = test_engine(dir_a.path(), 0).await;
+        let handle_b = test_engine(dir_b.path(), 0).await;
+        let port_b = handle_b.shared().http_port.load(Ordering::SeqCst);
+
+        // The unpinned probe learns B's identity and reaches it over HTTPS.
+        let device = handle_a
+            .discover_manual("127.0.0.1", port_b)
+            .await
+            .expect("manual discovery");
+        assert!(device.verified, "the probe reached B over HTTPS");
+
+        let file = dir_a.path().join("payload.txt");
+        std::fs::write(&file, b"data").unwrap();
+        let target = SendTargetParams {
+            fingerprint: Some(device.fingerprint.clone()),
+            host: None,
+            port: None,
+            require_paired: false,
+        };
+        let error = handle_a
+            .shared()
+            .send
+            .send_files(target.clone(), vec![file.clone()])
+            .await
+            .unwrap_err();
+        assert!(error.contains("not trusted"), "{error}");
+
+        // Explicit approval of the exact fingerprint is what enables a send.
+        handle_a.pair_device(&device.fingerprint).expect("pair");
+        let transfer_id = handle_a
+            .shared()
+            .send
+            .send_files(target, vec![file])
+            .await
+            .expect("trusted send starts");
+        assert!(!transfer_id.is_empty());
+
+        handle_a.shutdown().await.unwrap();
+        handle_b.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn changed_identity_cannot_inherit_a_pairing() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b1 = tempfile::tempdir().unwrap();
+        let dir_b2 = tempfile::tempdir().unwrap();
+        let port = free_port();
+
+        let handle_a = test_engine(dir_a.path(), 0).await;
+        let handle_b1 = test_engine(dir_b1.path(), port).await;
+
+        let device = handle_a
+            .discover_manual("127.0.0.1", port)
+            .await
+            .expect("discover the first identity");
+        handle_a.pair_device(&device.fingerprint).expect("pair");
+        let old = device.fingerprint.clone();
+        handle_b1.shutdown().await.unwrap();
+
+        // A different identity now answers on the previously paired channel.
+        let handle_b2 = test_engine(dir_b2.path(), port).await;
+        handle_a.refresh_discovery();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut changed = None;
+        while tokio::time::Instant::now() < deadline {
+            for device in handle_a.devices() {
+                if device.fingerprint != old {
+                    changed = Some(device.fingerprint);
+                    break;
+                }
+            }
+            if changed.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let changed = changed.expect("the changed identity was observed on the known channel");
+        assert!(
+            !handle_a.shared().pairing.lock().unwrap().contains(&changed),
+            "a changed identity must not inherit the old pairing"
+        );
+
+        let file = dir_a.path().join("payload.txt");
+        std::fs::write(&file, b"data").unwrap();
+        let error = handle_a
+            .shared()
+            .send
+            .send_files(
+                SendTargetParams {
+                    fingerprint: Some(changed),
+                    host: None,
+                    port: None,
+                    require_paired: false,
+                },
+                vec![file],
+            )
+            .await
+            .unwrap_err();
+        assert!(error.contains("not trusted"), "{error}");
+
+        // The old trust remains until explicitly forgotten.
+        {
+            let shared = handle_a.shared();
+            let mut pairing = shared.pairing.lock().unwrap();
+            assert!(pairing.contains(&old));
+            assert!(pairing.remove(&old).unwrap());
+            assert!(!pairing.contains(&old));
+        }
+
+        handle_a.shutdown().await.unwrap();
+        handle_b2.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pinned_client_rejects_a_certificate_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = EngineConfig::from_values_with(
+            Path::new("/run/user/1000"),
+            None,
+            Some("warn".to_string()),
+            settings(dir.path()),
+        )
+        .unwrap();
+        let handle = Engine::new(config, ApprovalMode::Harness)
+            .start()
+            .await
+            .unwrap();
+        let shared = handle.shared();
+        let port = shared.http_port.load(Ordering::SeqCst);
+
+        // A client that pins the wrong fingerprint must fail the handshake
+        // (this is the mechanism outgoing transfers rely on).
+        let client = localsend::http::client::v2::LsHttpClientV2::try_new(
+            shared.identity.key_pem(),
+            shared.identity.cert_pem(),
+            Some("0".repeat(64)),
+            Some(Duration::from_secs(2)),
+        )
+        .unwrap();
+        let payload = shared.identity.register_dto("Pin probe", port);
+        let result = client
+            .register(
+                localsend::model::discovery::ProtocolType::Https,
+                "127.0.0.1",
+                port,
+                payload,
+            )
+            .await;
+        assert!(result.is_err(), "a mismatched certificate must be rejected");
+
+        handle.shutdown().await.unwrap();
     }
 }

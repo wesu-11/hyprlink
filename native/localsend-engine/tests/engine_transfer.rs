@@ -114,6 +114,21 @@ async fn wait_for_path(path: &Path, timeout: Duration) -> bool {
     path.exists()
 }
 
+/// Discovers the receiver and explicitly trusts its fingerprint. Outgoing
+/// sends require a saved pairing: a successful HTTPS probe alone is not an
+/// approval.
+async fn discover_and_pair(sender: &TestEngine, receiver: &TestEngine) {
+    sender
+        .handle
+        .discover_manual("127.0.0.1", receiver.port())
+        .await
+        .expect("manual discovery");
+    sender
+        .handle
+        .pair_device(&receiver.fingerprint())
+        .expect("pair the receiver");
+}
+
 /// Answers the next incoming offer with `accept`.
 async fn answer_next_offer(
     handle: &EngineHandle,
@@ -162,11 +177,7 @@ async fn send_and_receive_round_trip_with_collision_safe_names() {
     let _ = &mut sender_events;
     let mut receiver_events = receiver.handle.subscribe();
 
-    sender
-        .handle
-        .discover_manual("127.0.0.1", receiver.port())
-        .await
-        .expect("manual discovery");
+    discover_and_pair(&sender, &receiver).await;
 
     let source_dir = tempfile::tempdir().unwrap();
     let source = source_dir.path().join("note.txt");
@@ -177,6 +188,7 @@ async fn send_and_receive_round_trip_with_collision_safe_names() {
         .handle
         .send_files(
             SendTargetParams {
+                require_paired: false,
                 fingerprint: Some(receiver.fingerprint()),
                 host: None,
                 port: None,
@@ -207,6 +219,7 @@ async fn send_and_receive_round_trip_with_collision_safe_names() {
         .handle
         .send_files(
             SendTargetParams {
+                require_paired: false,
                 fingerprint: Some(receiver.fingerprint()),
                 host: None,
                 port: None,
@@ -257,11 +270,7 @@ async fn declined_offers_fail_the_sender_and_expiry_declines() {
     let _ = &mut sender_events;
     let mut receiver_events = receiver.handle.subscribe();
 
-    sender
-        .handle
-        .discover_manual("127.0.0.1", receiver.port())
-        .await
-        .expect("manual discovery");
+    discover_and_pair(&sender, &receiver).await;
     let source_dir = tempfile::tempdir().unwrap();
     let source = source_dir.path().join("declined.txt");
     std::fs::write(&source, b"nope").unwrap();
@@ -270,6 +279,7 @@ async fn declined_offers_fail_the_sender_and_expiry_declines() {
         .handle
         .send_files(
             SendTargetParams {
+                require_paired: false,
                 fingerprint: Some(receiver.fingerprint()),
                 host: None,
                 port: None,
@@ -292,6 +302,7 @@ async fn declined_offers_fail_the_sender_and_expiry_declines() {
         .handle
         .send_files(
             SendTargetParams {
+                require_paired: false,
                 fingerprint: Some(receiver.fingerprint()),
                 host: None,
                 port: None,
@@ -349,16 +360,8 @@ async fn a_second_simultaneous_sender_is_answered_with_409() {
     let mut receiver_events = receiver.handle.subscribe();
     let mut second_events = second.handle.subscribe();
 
-    first
-        .handle
-        .discover_manual("127.0.0.1", receiver.port())
-        .await
-        .expect("manual discovery");
-    second
-        .handle
-        .discover_manual("127.0.0.1", receiver.port())
-        .await
-        .expect("manual discovery");
+    discover_and_pair(&first, &receiver).await;
+    discover_and_pair(&second, &receiver).await;
 
     let source_dir = tempfile::tempdir().unwrap();
     let source = source_dir.path().join("busy.txt");
@@ -369,6 +372,7 @@ async fn a_second_simultaneous_sender_is_answered_with_409() {
         .handle
         .send_files(
             SendTargetParams {
+                require_paired: false,
                 fingerprint: Some(receiver.fingerprint()),
                 host: None,
                 port: None,
@@ -390,6 +394,7 @@ async fn a_second_simultaneous_sender_is_answered_with_409() {
         .handle
         .send_files(
             SendTargetParams {
+                require_paired: false,
                 fingerprint: Some(receiver.fingerprint()),
                 host: None,
                 port: None,
@@ -608,11 +613,7 @@ async fn partial_acceptance_transfers_only_accepted_files() {
     let sender = start_engine("sender", Duration::from_secs(10)).await;
     let mut receiver_events = receiver.handle.subscribe();
 
-    sender
-        .handle
-        .discover_manual("127.0.0.1", receiver.port())
-        .await
-        .expect("manual discovery");
+    discover_and_pair(&sender, &receiver).await;
     let source_dir = tempfile::tempdir().unwrap();
     let first = source_dir.path().join("a.txt");
     let second = source_dir.path().join("b.txt");
@@ -623,6 +624,7 @@ async fn partial_acceptance_transfers_only_accepted_files() {
         .handle
         .send_files(
             SendTargetParams {
+                require_paired: false,
                 fingerprint: Some(receiver.fingerprint()),
                 host: None,
                 port: None,
@@ -684,11 +686,7 @@ async fn large_file_streams_in_chunks() {
     let sender = start_engine("sender", Duration::from_secs(10)).await;
     let mut receiver_events = receiver.handle.subscribe();
 
-    sender
-        .handle
-        .discover_manual("127.0.0.1", receiver.port())
-        .await
-        .expect("manual discovery");
+    discover_and_pair(&sender, &receiver).await;
     let source_dir = tempfile::tempdir().unwrap();
     let source = source_dir.path().join("large.bin");
     // 5 MiB: several 512 KiB stream chunks, well above the channel capacity.
@@ -701,6 +699,7 @@ async fn large_file_streams_in_chunks() {
         .handle
         .send_files(
             SendTargetParams {
+                require_paired: false,
                 fingerprint: Some(receiver.fingerprint()),
                 host: None,
                 port: None,
@@ -745,11 +744,7 @@ async fn service_mode_declines_when_no_approval_client_is_connected() {
     let sender = start_engine("sender", Duration::from_secs(10)).await;
     let mut receiver_events = receiver.handle.subscribe();
 
-    sender
-        .handle
-        .discover_manual("127.0.0.1", receiver.port())
-        .await
-        .expect("manual discovery");
+    discover_and_pair(&sender, &receiver).await;
     let source_dir = tempfile::tempdir().unwrap();
     let source = source_dir.path().join("nobody-home.txt");
     std::fs::write(&source, b"data").unwrap();
@@ -758,6 +753,7 @@ async fn service_mode_declines_when_no_approval_client_is_connected() {
         .handle
         .send_files(
             SendTargetParams {
+                require_paired: false,
                 fingerprint: Some(receiver.fingerprint()),
                 host: None,
                 port: None,
@@ -787,11 +783,7 @@ async fn local_cancellation_aborts_the_transfer_and_clears_the_offer() {
     let sender = start_engine("sender", Duration::from_secs(10)).await;
     let mut receiver_events = receiver.handle.subscribe();
 
-    sender
-        .handle
-        .discover_manual("127.0.0.1", receiver.port())
-        .await
-        .expect("manual discovery");
+    discover_and_pair(&sender, &receiver).await;
     let source_dir = tempfile::tempdir().unwrap();
     let source = source_dir.path().join("cancel-me.bin");
     std::fs::write(&source, vec![9u8; 1024]).unwrap();
@@ -800,6 +792,7 @@ async fn local_cancellation_aborts_the_transfer_and_clears_the_offer() {
         .handle
         .send_files(
             SendTargetParams {
+                require_paired: false,
                 fingerprint: Some(receiver.fingerprint()),
                 host: None,
                 port: None,

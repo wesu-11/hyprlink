@@ -63,7 +63,13 @@ describe("hyprlinkd lifecycle", () => {
         "--log-level",
         "error",
       ];
-      const env = { XDG_RUNTIME_DIR: runtime, XDG_CONFIG_HOME: join(dir, "config") };
+      const env = {
+        XDG_RUNTIME_DIR: runtime,
+        XDG_CONFIG_HOME: join(dir, "config"),
+        XDG_DATA_HOME: join(dir, "data"),
+        XDG_CACHE_HOME: join(dir, "cache"),
+        XDG_STATE_HOME: join(dir, "state"),
+      };
 
       const first = spawnDaemon(args, { env });
       try {
@@ -99,7 +105,13 @@ describe("hyprlinkd lifecycle", () => {
     ]) {
       const proc = spawnDaemon([...args, "--config", configPath, "--log-level", "error"], {
         cwd,
-        env: { XDG_RUNTIME_DIR: runtime },
+        env: {
+          XDG_RUNTIME_DIR: runtime,
+          XDG_CONFIG_HOME: join(dir, "config"),
+          XDG_DATA_HOME: join(dir, "data"),
+          XDG_CACHE_HOME: join(dir, "cache"),
+          XDG_STATE_HOME: join(dir, "state"),
+        },
       });
       expect(await proc.exited).toBe(2);
       expect(existsSync(join(cwd, "relative.sock"))).toBe(false);

@@ -77,6 +77,21 @@ async fn send(stream: &mut UnixStream, frame: &str) {
     stream.write_all(frame.as_bytes()).await.expect("write");
 }
 
+/// Reads frames until the response with `id` arrives, skipping engine events.
+async fn next_response(
+    reader: &mut FrameReader,
+    stream: &mut UnixStream,
+    id: &str,
+) -> hyprlink_ls_engine::ipc::Response {
+    loop {
+        match Envelope::parse(&reader.next(stream).await).expect("frame") {
+            Envelope::Response(response) if response.id == id => return response,
+            Envelope::Event(_) => continue,
+            other => panic!("expected response {id}, got {other:?}"),
+        }
+    }
+}
+
 #[tokio::test]
 async fn ipc_handshake_status_errors_and_shutdown() {
     let directory = tempfile::tempdir().expect("temp dir");
@@ -168,6 +183,93 @@ async fn ipc_handshake_status_errors_and_shutdown() {
             assert_eq!(response.error.expect("error").code, "METHOD_NOT_FOUND");
         }
         other => panic!("expected error response, got {other:?}"),
+    }
+
+    // Runtime LocalSend settings are updated over IPC and reflected in status.
+    let new_receive = directory.path().join("new-receive");
+    let update = Envelope::Request(Request {
+        v: PROTOCOL_VERSION,
+        id: "t-settings".to_string(),
+        method: "localsend.updateSettings".to_string(),
+        params: serde_json::json!({
+            "receiveDir": new_receive.display().to_string(),
+            "autoAcceptPaired": true,
+            "offerTimeoutSecs": 30
+        }),
+    });
+    send(&mut stream, &update.encode().expect("encode")).await;
+    {
+        let response = next_response(&mut reader, &mut stream, "t-settings").await;
+        assert!(response.ok, "{response:?}");
+        let result = response.result.expect("result");
+        assert_eq!(result["receiveDir"], new_receive.display().to_string());
+        assert_eq!(result["autoAcceptPaired"], true);
+        assert_eq!(result["offerTimeoutSecs"], 30);
+    }
+    let status_request = Envelope::Request(Request {
+        v: PROTOCOL_VERSION,
+        id: "t-status-2".to_string(),
+        method: "localsend.getStatus".to_string(),
+        params: serde_json::json!({}),
+    });
+    send(&mut stream, &status_request.encode().expect("encode")).await;
+    {
+        let response = next_response(&mut reader, &mut stream, "t-status-2").await;
+        let result = response.result.expect("result");
+        assert_eq!(result["receiveDir"], new_receive.display().to_string());
+        assert_eq!(result["offerTimeoutSecs"], 30);
+    }
+
+    // The filesystem root is never an approved share root.
+    let bad_roots = Envelope::Request(Request {
+        v: PROTOCOL_VERSION,
+        id: "t-roots-bad".to_string(),
+        method: "localsend.setShareRoots".to_string(),
+        params: serde_json::json!({ "roots": ["/"] }),
+    });
+    send(&mut stream, &bad_roots.encode().expect("encode")).await;
+    match Envelope::parse(&reader.next(&mut stream).await).expect("roots frame") {
+        Envelope::Response(response) => {
+            assert!(!response.ok);
+            assert_eq!(response.error.expect("error").code, "LOCALSEND_ERROR");
+        }
+        other => panic!("expected roots error, got {other:?}"),
+    }
+
+    // A valid quick-share root is canonicalized and accepted.
+    let share_dir = directory.path().join("share");
+    std::fs::create_dir_all(&share_dir).expect("share dir");
+    let roots = Envelope::Request(Request {
+        v: PROTOCOL_VERSION,
+        id: "t-roots".to_string(),
+        method: "localsend.setShareRoots".to_string(),
+        params: serde_json::json!({ "roots": [share_dir.display().to_string()] }),
+    });
+    send(&mut stream, &roots.encode().expect("encode")).await;
+    {
+        let response = next_response(&mut reader, &mut stream, "t-roots").await;
+        assert!(response.ok, "{response:?}");
+        assert_eq!(response.result.expect("result")["count"], 1);
+    }
+
+    // Quick-share sends refuse a manual address: it is not a paired identity.
+    let artifact = Envelope::Request(Request {
+        v: PROTOCOL_VERSION,
+        id: "t-artifact".to_string(),
+        method: "localsend.sendArtifact".to_string(),
+        params: serde_json::json!({
+            "artifactId": "qs_0123456789abcdef0123456789abcdef",
+            "path": share_dir.join("note.txt").display().to_string(),
+            "target": { "host": "127.0.0.1", "port": 9, "requirePaired": true }
+        }),
+    });
+    send(&mut stream, &artifact.encode().expect("encode")).await;
+    {
+        let response = next_response(&mut reader, &mut stream, "t-artifact").await;
+        assert!(!response.ok);
+        let error = response.error.expect("error");
+        assert_eq!(error.code, "LOCALSEND_ERROR");
+        assert!(error.message.contains("paired"), "{}", error.message);
     }
 
     // Unsupported protocol versions are answered, not guessed at.

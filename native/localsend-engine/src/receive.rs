@@ -101,7 +101,7 @@ pub enum IncomingDecision {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(tag = "outcome", content = "details", rename_all = "snake_case")]
 pub enum ResolveOutcome {
     Accepted {
         files: usize,
@@ -166,7 +166,7 @@ impl ActiveReceive {
 }
 
 struct Inner {
-    settings: LocalSendSettings,
+    settings: Arc<Mutex<LocalSendSettings>>,
     mode: ApprovalMode,
     events: EventSink,
     transfers: Arc<TransferRegistry>,
@@ -186,7 +186,7 @@ pub struct ReceiveService {
 }
 
 pub struct ReceiveDeps {
-    pub settings: LocalSendSettings,
+    pub settings: Arc<Mutex<LocalSendSettings>>,
     pub mode: ApprovalMode,
     pub events: EventSink,
     pub transfers: Arc<TransferRegistry>,
@@ -228,6 +228,11 @@ impl ReceiveService {
             .collect();
         offers.sort_by(|left, right| left.request_id.cmp(&right.request_id));
         offers
+    }
+
+    /// A consistent copy of the current runtime settings.
+    pub fn settings(&self) -> LocalSendSettings {
+        self.inner.settings.lock().unwrap().clone()
     }
 
     /// Declines every pending offer (for example when the last approval client
@@ -320,6 +325,7 @@ impl ReceiveService {
         if decision_tx.is_closed() {
             return;
         }
+        let settings = self.settings();
         // Only the core's verified certificate fingerprint can establish a
         // verified peer; `info.fingerprint` is self-reported.
         let verification = match &sender_fingerprint {
@@ -336,7 +342,7 @@ impl ReceiveService {
             }
         }
 
-        let expires_at_epoch_ms = epoch_ms() + self.inner.settings.offer_timeout.as_millis() as u64;
+        let expires_at_epoch_ms = epoch_ms() + settings.offer_timeout.as_millis() as u64;
         let paired = verification == PeerVerification::VerifiedTls
             && sender_fingerprint.as_deref().is_some_and(|fingerprint| {
                 self.inner.pairing.lock().unwrap().contains(fingerprint)
@@ -345,19 +351,19 @@ impl ReceiveService {
         let mut incoming_files = Vec::new();
         let mut total_bytes = 0u64;
         let mut validation_error = None;
-        if files.len() > self.inner.settings.max_files_per_request {
+        if files.len() > settings.max_files_per_request {
             validation_error = Some(format!(
                 "too many files: {} (limit {})",
                 files.len(),
-                self.inner.settings.max_files_per_request
+                settings.max_files_per_request
             ));
         }
         for dto in files.values() {
             total_bytes = total_bytes.saturating_add(dto.size);
-            if dto.size > self.inner.settings.max_file_bytes {
+            if dto.size > settings.max_file_bytes {
                 validation_error = Some(format!(
                     "file too large: {} bytes (limit {})",
-                    dto.size, self.inner.settings.max_file_bytes
+                    dto.size, settings.max_file_bytes
                 ));
             }
             match RelativePath::parse(&dto.file_name) {
@@ -376,18 +382,16 @@ impl ReceiveService {
                 }
             }
         }
-        if total_bytes > self.inner.settings.max_request_bytes {
+        if total_bytes > settings.max_request_bytes {
             validation_error = Some(format!(
                 "request too large: {total_bytes} bytes (limit {})",
-                self.inner.settings.max_request_bytes
+                settings.max_request_bytes
             ));
         }
         if validation_error.is_none() {
-            if let Err(error) = safe_fs::ensure_space(
-                &self.inner.settings.receive_dir,
-                total_bytes,
-                self.inner.settings.min_free_bytes,
-            ) {
+            if let Err(error) =
+                safe_fs::ensure_space(&settings.receive_dir, total_bytes, settings.min_free_bytes)
+            {
                 validation_error = Some(format!("not enough space: {error}"));
             }
         }
@@ -429,10 +433,7 @@ impl ReceiveService {
 
         // Only an explicitly paired, TLS-verified peer may be auto-accepted,
         // and only in service mode: the harness asks for every offer.
-        if self.inner.mode == ApprovalMode::Service
-            && self.inner.settings.auto_accept_paired
-            && paired
-        {
+        if self.inner.mode == ApprovalMode::Service && settings.auto_accept_paired && paired {
             let accepted: HashSet<String> = files.keys().cloned().collect();
             if decision_tx
                 .send(PrepareUploadDecisionV2::Accept(accepted.clone()))
@@ -454,7 +455,7 @@ impl ReceiveService {
             return;
         }
 
-        let deadline = Instant::now() + self.inner.settings.offer_timeout;
+        let deadline = Instant::now() + settings.offer_timeout;
         self.inner.pending.lock().unwrap().insert(
             session_id,
             PendingOffer {
@@ -654,6 +655,7 @@ impl ReceiveService {
         dto: FileDto,
         target_tx: oneshot::Sender<FileUploadTarget>,
     ) {
+        let settings = self.settings();
         let prepared = {
             let mut active = self.inner.active.lock().unwrap();
             let Some(session) = active.get_mut(&session_id) else {
@@ -665,7 +667,7 @@ impl ReceiveService {
             if file.state != ReceiveFileState::Pending || file.dto.id != dto.id {
                 return;
             }
-            match StagedDestination::create(&self.inner.settings.receive_dir, &file.relative) {
+            match StagedDestination::create(&settings.receive_dir, &file.relative) {
                 Ok(staged) => {
                     file.state = ReceiveFileState::Active;
                     session.in_flight += 1;

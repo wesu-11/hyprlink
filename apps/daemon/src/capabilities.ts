@@ -11,10 +11,10 @@ export function detectCapabilities(): DaemonCapabilities {
   return {
     phoneApi: false, // Phase 3
     hyprland: false, // no Hyprland adapter yet (Phase 3)
-    localsend: false, // engine integration is Phase 1/2
-    quickshellIpc: true, // local Unix-socket IPC server implemented in Phase 0
+    localsend: true, // engine bridge, device/transfer events, approvals
+    quickshellIpc: true, // local Unix-socket IPC server with pushed events
     input: false, // Phase 4, opt-in
-    clipboard: false, // Phase 5
-    screenshot: false, // Phase 5
+    clipboard: true, // quick-share reads the clipboard safely
+    screenshot: true, // quick-share shares configured screenshots
   };
 }

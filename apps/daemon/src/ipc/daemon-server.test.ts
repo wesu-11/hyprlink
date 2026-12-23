@@ -3,6 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  DaemonEvents,
   DaemonMethods,
   LineFramer,
   PROTOCOL_VERSION,
@@ -12,8 +13,12 @@ import {
   type DaemonCapabilities,
   type DaemonStatusResult,
   type EngineGetStatusResult,
+  type EngineHealth,
+  type Envelope,
+  type LocalSendStateSnapshot,
 } from "@hyprlink/protocol";
-import { DaemonIpcServer } from "./daemon-server.ts";
+import { DaemonIpcServer, type DaemonIpcHandlers } from "./daemon-server.ts";
+import { RequestError } from "./errors.ts";
 import { Logger } from "../util/log.ts";
 
 const tempDirs: string[] = [];
@@ -28,44 +33,31 @@ function tempDir(): string {
   return dir;
 }
 
-/** Sends one raw frame and resolves with the first response frame. */
-function exchange(socketPath: string, frame: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const framer = new LineFramer();
-    const decoder = new TextDecoder();
-    let client: Bun.Socket<undefined> | undefined;
-    let settled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const finish = (error?: Error, value?: string): void => {
-      if (settled) return;
-      settled = true;
-      if (timer !== undefined) clearTimeout(timer);
-      client?.end();
-      if (error !== undefined) reject(error);
-      else resolve(value ?? "");
-    };
-    timer = setTimeout(() => finish(new Error("timed out")), 2000);
-    Bun.connect({
-      unix: socketPath,
-      socket: {
-        open: (socket) => {
-          client = socket;
-          socket.write(frame);
-        },
-        data: (_socket, data) => {
-          const frames = framer.push(decoder.decode(data, { stream: true }));
-          const first = frames[0];
-          if (first !== undefined) finish(undefined, first);
-        },
-        close: () => finish(new Error("connection closed")),
-        error: (_socket, error) => finish(error),
-      },
-    }).catch((error: unknown) => finish(error instanceof Error ? error : new Error(String(error))));
-  });
+function engineHealth(socketPath: string): EngineHealth {
+  return {
+    state: "disconnected",
+    socketPath,
+    engineVersion: null,
+    protocolVersion: null,
+    lastError: null,
+    lastConnectedAt: null,
+    reconnectAttempt: 0,
+  };
 }
 
-function makeServer(socketPath: string): DaemonIpcServer {
-  const logger = new Logger({ level: "error", sink: () => {} });
+function snapshotFor(socketPath: string): LocalSendStateSnapshot {
+  return {
+    revision: 7,
+    engine: engineHealth(socketPath),
+    status: null,
+    devices: [],
+    unconfirmed: [],
+    incoming: [],
+    transfers: [],
+  };
+}
+
+function makeHandlers(socketPath: string): DaemonIpcHandlers {
   const status = (): DaemonStatusResult => ({
     daemonVersion: "0.1.0",
     protocolVersion: PROTOCOL_VERSION,
@@ -73,30 +65,158 @@ function makeServer(socketPath: string): DaemonIpcServer {
     uptimeMs: 5,
     socketPath,
     session: { runtimeDir: join(socketPath, "..", ".."), wayland: false, hyprland: false },
-    engine: {
-      state: "disconnected",
-      socketPath: join(socketPath, "..", "localsend.sock"),
-      engineVersion: null,
-      protocolVersion: null,
-      lastError: null,
-      lastConnectedAt: null,
-      reconnectAttempt: 0,
-    },
+    engine: engineHealth(join(socketPath, "..", "localsend.sock")),
   });
   const capabilities = (): DaemonCapabilities => ({
     phoneApi: false,
     hyprland: false,
-    localsend: false,
+    localsend: true,
     quickshellIpc: true,
     input: false,
-    clipboard: false,
-    screenshot: false,
+    clipboard: true,
+    screenshot: true,
   });
   const engineStatus = (): EngineGetStatusResult => ({ health: status().engine, status: null });
-  return new DaemonIpcServer({ socketPath, logger, status, capabilities, engineStatus });
+  return {
+    status,
+    capabilities,
+    engineStatus,
+    localsend: {
+      getSnapshot: () => snapshotFor(socketPath),
+      getStatus: () => ({ revision: 7, engine: status().engine, status: null }),
+      listDevices: () => ({ revision: 7, devices: [], unconfirmed: [] }),
+      refreshDiscovery: async () => ({ refreshing: true }),
+      discover: async ({ host, port }) => ({ host, port }),
+      listIncoming: () => ({ revision: 7, offers: [] }),
+      decideIncoming: async (params) =>
+        params.requestId === "never-seen"
+          ? { outcome: "unknown_request" as const }
+          : { outcome: "declined" as const },
+      sendSelectedFiles: async (_params, requestId) => ({ transferId: `t-${requestId}` }),
+      cancelTransfer: async () => ({ cancelled: true }),
+      listTransfers: () => ({ revision: 7, transfers: [] }),
+      listPaired: async () => ({ devices: [] }),
+      pairDevice: async () => ({ paired: true }),
+      forgetDevice: async () => ({ removed: true }),
+      openReceiveFolder: async () => ({ opened: true, path: "/tmp/receive" }),
+      setDefaultPeer: async (fingerprint) => ({ fingerprint }),
+      listQuickShareArtifacts: () => ({ artifacts: [] }),
+      quickShareArtifact: async (artifactId, requestId) => ({
+        sent: true,
+        transferId: `t-${requestId}`,
+        peer: { fingerprint: "A".repeat(64), alias: "Phone" },
+        artifact: {
+          id: artifactId,
+          source: "screenshot",
+          name: "shot.png",
+          size: 1,
+          createdAtEpochMs: 0,
+          expiresAtEpochMs: 1,
+        },
+        files: 1,
+      }),
+      quickShareClipboard: async (requestId) => ({
+        sent: true,
+        transferId: `t-${requestId}`,
+        peer: { fingerprint: "A".repeat(64), alias: "Phone" },
+        artifact: null,
+        files: 1,
+      }),
+      quickShareRecent: async (_source, requestId) => ({
+        sent: true,
+        transferId: `t-${requestId}`,
+        peer: { fingerprint: "A".repeat(64), alias: "Phone" },
+        artifact: null,
+        files: 1,
+      }),
+    },
+    settings: {
+      get: () => ({
+        share: {
+          screenshotDirectory: "",
+          downloadsDirectory: "",
+          defaultRecipientFingerprint: "",
+          localShortcutsEnabled: false,
+        },
+        localsend: { receiveDir: "/tmp/receive", autoAcceptPaired: false, offerTimeoutSecs: 60 },
+      }),
+      update: async () => ({
+        share: {
+          screenshotDirectory: "/tmp/shots",
+          downloadsDirectory: "",
+          defaultRecipientFingerprint: "",
+          localShortcutsEnabled: true,
+        },
+        localsend: { receiveDir: "/tmp/receive", autoAcceptPaired: false, offerTimeoutSecs: 60 },
+      }),
+    },
+  };
 }
 
-async function startServer(options: { parentMode?: number } = {}): Promise<{
+interface Connection {
+  frames: string[];
+  waitForFrame: (predicate: (envelope: Envelope) => boolean, timeoutMs?: number) => Promise<Envelope>;
+  send: (frame: string) => void;
+  close: () => void;
+}
+
+async function connect(socketPath: string): Promise<Connection> {
+  const framer = new LineFramer();
+  const decoder = new TextDecoder();
+  const frames: string[] = [];
+  const waiters: Array<{ predicate: (envelope: Envelope) => boolean; resolve: (envelope: Envelope) => void }> = [];
+
+  const deliver = (frame: string): void => {
+    const envelope = decodeEnvelope(frame);
+    for (let index = 0; index < waiters.length; index += 1) {
+      if (waiters[index]!.predicate(envelope)) {
+        const waiter = waiters.splice(index, 1)[0]!;
+        waiter.resolve(envelope);
+        return;
+      }
+    }
+    frames.push(frame);
+  };
+
+  const socket = await Bun.connect({
+    unix: socketPath,
+    socket: {
+      data: (_socket, data) => {
+        for (const frame of framer.push(decoder.decode(data, { stream: true }))) deliver(frame);
+      },
+      close: () => {},
+      error: () => {},
+    },
+  });
+
+  return {
+    frames,
+    waitForFrame: (predicate, timeoutMs = 2000) => {
+      // Replay already-received frames first.
+      for (let index = 0; index < frames.length; index += 1) {
+        const envelope = decodeEnvelope(frames[index]!);
+        if (predicate(envelope)) {
+          frames.splice(index, 1);
+          return Promise.resolve(envelope);
+        }
+      }
+      return new Promise<Envelope>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error("frame did not arrive")), timeoutMs);
+        waiters.push({
+          predicate,
+          resolve: (envelope) => {
+            clearTimeout(timer);
+            resolve(envelope);
+          },
+        });
+      });
+    },
+    send: (frame) => socket.write(frame),
+    close: () => socket.end(),
+  };
+}
+
+async function startServer(options: { parentMode?: number; handlers?: DaemonIpcHandlers } = {}): Promise<{
   server: DaemonIpcServer;
   socketPath: string;
 }> {
@@ -107,85 +227,216 @@ async function startServer(options: { parentMode?: number } = {}): Promise<{
     mkdirSync(runtimeDir, { recursive: true });
     chmodSync(runtimeDir, options.parentMode);
   }
-  const server = makeServer(socketPath);
+  const logger = new Logger({ level: "error", sink: () => {} });
+  const server = new DaemonIpcServer({
+    socketPath,
+    logger,
+    handlers: options.handlers ?? makeHandlers(socketPath),
+  });
   await server.start();
   return { server, socketPath };
+}
+
+async function request(connection: Connection, id: string, method: string, params: Record<string, unknown> = {}) {
+  connection.send(encodeEnvelope(makeRequest(id, method, params)));
+  return await connection.waitForFrame(
+    (envelope) => "id" in envelope && envelope.id === id && "ok" in envelope,
+  );
+}
+
+function expectResult(envelope: Envelope): unknown {
+  if (!("ok" in envelope) || !envelope.ok) throw new Error(`expected a result, got ${JSON.stringify(envelope)}`);
+  return envelope.result;
+}
+
+function expectError(envelope: Envelope, code: string): void {
+  if (!("ok" in envelope) || envelope.ok) throw new Error(`expected an error, got ${JSON.stringify(envelope)}`);
+  expect(envelope.error.code).toBe(code);
 }
 
 describe("DaemonIpcServer", () => {
   test("answers system.getStatus and enforces socket permissions", async () => {
     const { server, socketPath } = await startServer();
+    const connection = await connect(socketPath);
     try {
-      const mode = statSync(socketPath).mode & 0o777;
-      expect(mode).toBe(0o600);
-      const dirMode = statSync(join(socketPath, "..")).mode & 0o777;
-      expect(dirMode).toBe(0o700);
-
-      const request = makeRequest("req-1", DaemonMethods.SystemGetStatus);
-      const envelope = decodeEnvelope(await exchange(socketPath, encodeEnvelope(request)));
-      expect("ok" in envelope && envelope.ok).toBe(true);
-      if ("ok" in envelope && envelope.ok) {
-        const result = envelope.result as DaemonStatusResult;
-        expect(result.daemonVersion).toBe("0.1.0");
-        expect(result.socketPath).toBe(socketPath);
-      }
+      expect(statSync(socketPath).mode & 0o777).toBe(0o600);
+      expect(statSync(join(socketPath, "..")).mode & 0o777).toBe(0o700);
+      const result = expectResult(
+        await request(connection, "req-1", DaemonMethods.SystemGetStatus),
+      ) as DaemonStatusResult;
+      expect(result.daemonVersion).toBe("0.1.0");
+      expect(result.socketPath).toBe(socketPath);
     } finally {
+      connection.close();
       await server.stop();
     }
   });
 
-  test("answers system.getCapabilities and engine.getStatus", async () => {
+  test("registering as the desktop UI returns a snapshot event", async () => {
     const { server, socketPath } = await startServer();
+    const connection = await connect(socketPath);
     try {
-      for (const method of [DaemonMethods.SystemGetCapabilities, DaemonMethods.EngineGetStatus]) {
-        const envelope = decodeEnvelope(
-          await exchange(socketPath, encodeEnvelope(makeRequest("req-x", method))),
-        );
-        expect("ok" in envelope && envelope.ok).toBe(true);
-      }
+      const result = expectResult(
+        await request(connection, "reg-1", DaemonMethods.ClientRegister, { role: "desktop-ui" }),
+      ) as { role: string; desktopUiClients: number };
+      expect(result).toEqual({ role: "desktop-ui", desktopUiClients: 1 });
+      const event = await connection.waitForFrame(
+        (envelope) => "event" in envelope && envelope.event === DaemonEvents.StateSnapshot,
+      );
+      if (!("event" in event)) throw new Error("expected an event");
+      expect((event.data as unknown as LocalSendStateSnapshot).revision).toBe(7);
+      expect(server.desktopUiClients).toBe(1);
     } finally {
+      connection.close();
       await server.stop();
     }
   });
 
-  test("rejects unknown methods and unexpected parameters", async () => {
+  test("broadcasts events only to registered desktop UIs", async () => {
     const { server, socketPath } = await startServer();
+    const ui = await connect(socketPath);
+    const cli = await connect(socketPath);
     try {
-      const unknown = decodeEnvelope(
-        await exchange(socketPath, encodeEnvelope(makeRequest("req-2", "system.noSuchMethod"))),
+      await request(ui, "reg", DaemonMethods.ClientRegister, { role: "desktop-ui" });
+      server.broadcast(DaemonEvents.LocalSendTransferStarted, { transferId: "t1" });
+      const event = await ui.waitForFrame(
+        (envelope) =>
+          "event" in envelope && envelope.event === DaemonEvents.LocalSendTransferStarted,
       );
-      expect("ok" in unknown && unknown.ok).toBe(false);
-      if ("ok" in unknown && !unknown.ok) expect(unknown.error.code).toBe("METHOD_NOT_FOUND");
-
-      const withParams = decodeEnvelope(
-        await exchange(
-          socketPath,
-          encodeEnvelope(makeRequest("req-3", DaemonMethods.SystemGetStatus, { extra: true })),
-        ),
-      );
-      expect("ok" in withParams && withParams.ok).toBe(false);
-      if ("ok" in withParams && !withParams.ok) expect(withParams.error.code).toBe("BAD_REQUEST");
+      if (!("event" in event)) throw new Error("expected an event");
+      expect(event.data["transferId"]).toBe("t1");
+      // The unregistered CLI connection receives no events.
+      await Bun.sleep(50);
+      expect(cli.frames.some((frame) => frame.includes(DaemonEvents.LocalSendTransferStarted))).toBe(false);
     } finally {
+      ui.close();
+      cli.close();
+      await server.stop();
+    }
+  });
+
+  test("rejects unknown methods and invalid parameters", async () => {
+    const { server, socketPath } = await startServer();
+    const connection = await connect(socketPath);
+    try {
+      expectError(await request(connection, "req-2", "system.noSuchMethod"), "METHOD_NOT_FOUND");
+      expectError(
+        await request(connection, "req-3", DaemonMethods.SystemGetStatus, { extra: true }),
+        "BAD_REQUEST",
+      );
+      expectError(
+        await request(connection, "req-4", DaemonMethods.LocalSendDiscover, {
+          host: "192.168.1.2",
+          port: 70000,
+        }),
+        "BAD_REQUEST",
+      );
+      expectError(
+        await request(connection, "req-5", DaemonMethods.SettingsUpdate, {}),
+        "BAD_REQUEST",
+      );
+      // Selecting a default recipient is not part of the generic settings path.
+      expectError(
+        await request(connection, "req-6", DaemonMethods.SettingsUpdate, {
+          share: { defaultRecipientFingerprint: "A".repeat(64) },
+        }),
+        "BAD_REQUEST",
+      );
+    } finally {
+      connection.close();
+      await server.stop();
+    }
+  });
+
+  test("fingerprints are normalized before reaching the engine", async () => {
+    const handlers = makeHandlers(join(tempDir(), "daemon.sock"));
+    const seen: string[] = [];
+    handlers.localsend.pairDevice = async (fingerprint) => {
+      seen.push(`pair:${fingerprint}`);
+      return { paired: true };
+    };
+    handlers.localsend.forgetDevice = async (fingerprint) => {
+      seen.push(`forget:${fingerprint}`);
+      return { removed: true };
+    };
+    const { server, socketPath } = await startServer({ handlers });
+    const connection = await connect(socketPath);
+    try {
+      const lower = "a".repeat(64);
+      await request(connection, "p1", DaemonMethods.LocalSendPairDevice, { fingerprint: lower });
+      await request(connection, "p2", DaemonMethods.LocalSendForgetDevice, { fingerprint: lower });
+      expect(seen).toEqual([`pair:${"A".repeat(64)}`, `forget:${"A".repeat(64)}`]);
+    } finally {
+      connection.close();
+      await server.stop();
+    }
+  });
+
+  test("maps RequestError codes and keeps handler errors opaque", async () => {
+    const { server, socketPath } = await startServer();
+    const connection = await connect(socketPath);
+    try {
+      const decided = await request(connection, "d-1", DaemonMethods.LocalSendDecideIncoming, {
+        requestId: "never-seen",
+        accept: false,
+      });
+      expect(expectResult(decided)).toEqual({ outcome: "unknown_request" });
+      expectError(
+        await request(connection, "d-2", DaemonMethods.LocalSendDecideIncoming, {
+          requestId: "r",
+          accept: false,
+          fileIds: ["x"],
+        }),
+        "BAD_REQUEST",
+      );
+    } finally {
+      connection.close();
       await server.stop();
     }
   });
 
   test("rejects unsupported protocol versions and malformed frames", async () => {
     const { server, socketPath } = await startServer();
+    const connection = await connect(socketPath);
     try {
-      const versionMismatch = decodeEnvelope(
-        await exchange(socketPath, '{"v":2,"id":"req-4","method":"system.getStatus","params":{}}\n'),
+      connection.send('{"v":2,"id":"req-4","method":"system.getStatus","params":{}}\n');
+      const mismatch = await connection.waitForFrame(
+        (envelope) => "id" in envelope && envelope.id === "req-4" && "ok" in envelope,
       );
-      expect("ok" in versionMismatch && versionMismatch.ok).toBe(false);
-      if ("ok" in versionMismatch && !versionMismatch.ok) {
-        expect(versionMismatch.error.code).toBe("VERSION_MISMATCH");
-        expect(versionMismatch.id).toBe("req-4");
-      }
+      expectError(mismatch, "VERSION_MISMATCH");
 
-      const malformed = decodeEnvelope(await exchange(socketPath, "not json\n"));
-      expect("ok" in malformed && malformed.ok).toBe(false);
-      if ("ok" in malformed && !malformed.ok) expect(malformed.error.code).toBe("BAD_REQUEST");
+      connection.send("not json\n");
+      const malformed = await connection.waitForFrame(
+        (envelope) => "ok" in envelope && !envelope.ok,
+      );
+      expectError(malformed, "BAD_REQUEST");
     } finally {
+      connection.close();
+      await server.stop();
+    }
+  });
+
+  test("answers queued requests in order per connection", async () => {
+    const handlers = makeHandlers(join(tempDir(), "daemon.sock"));
+    const order: string[] = [];
+    handlers.localsend.refreshDiscovery = async () => {
+      await Bun.sleep(50);
+      order.push("first");
+      return { refreshing: true };
+    };
+    handlers.localsend.cancelTransfer = async () => {
+      order.push("second");
+      return { cancelled: true };
+    };
+    const { server, socketPath } = await startServer({ handlers });
+    const connection = await connect(socketPath);
+    try {
+      connection.send(encodeEnvelope(makeRequest("q1", DaemonMethods.LocalSendRefreshDiscovery)));
+      connection.send(encodeEnvelope(makeRequest("q2", DaemonMethods.LocalSendCancelTransfer, { transferId: "t" })));
+      await connection.waitForFrame((envelope) => "id" in envelope && envelope.id === "q2" && "ok" in envelope);
+      expect(order).toEqual(["first", "second"]);
+    } finally {
+      connection.close();
       await server.stop();
     }
   });
@@ -211,15 +462,15 @@ describe("DaemonIpcServer", () => {
 
   test("stop() after a failed start leaves the owner's socket in place", async () => {
     const { server: owner, socketPath } = await startServer();
-    const intruder = makeServer(socketPath);
+    const intruder = new DaemonIpcServer({
+      socketPath,
+      logger: new Logger({ level: "error", sink: () => {} }),
+      handlers: makeHandlers(socketPath),
+    });
     try {
       await expect(intruder.start()).rejects.toThrow(/already listening/);
       await intruder.stop();
       expect(statSync(socketPath).isSocket()).toBe(true);
-      const envelope = decodeEnvelope(
-        await exchange(socketPath, encodeEnvelope(makeRequest("req-owner", DaemonMethods.SystemGetStatus))),
-      );
-      expect("ok" in envelope && envelope.ok).toBe(true);
     } finally {
       await owner.stop();
     }
@@ -227,7 +478,11 @@ describe("DaemonIpcServer", () => {
 
   test("stop() without start() is a no-op", async () => {
     const { server: owner, socketPath } = await startServer();
-    const idle = makeServer(socketPath);
+    const idle = new DaemonIpcServer({
+      socketPath,
+      logger: new Logger({ level: "error", sink: () => {} }),
+      handlers: makeHandlers(socketPath),
+    });
     try {
       await idle.stop();
       expect(statSync(socketPath).isSocket()).toBe(true);

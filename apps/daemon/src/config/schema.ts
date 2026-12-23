@@ -29,6 +29,17 @@ export const QuickShareConfigSchema = z
   })
   .strict();
 
+export const LocalSendConfigSchema = z
+  .object({
+    /** Empty means "use the engine's default receive directory". */
+    receive_directory: DirectorySettingSchema.default(""),
+    /** Accept offers of explicitly paired, TLS-verified peers without asking. */
+    auto_accept_paired: z.boolean().default(false),
+    /** How long an incoming offer waits for a decision. */
+    offer_timeout_seconds: z.number().int().min(1).max(3600).default(60),
+  })
+  .strict();
+
 export const ShareConfigSchema = z
   .object({
     /** Desktop folder picker value; empty means "not configured". */
@@ -49,12 +60,18 @@ export const DaemonConfigSchema = z
       default_recipient_fingerprint: "",
       quick_share: { local_shortcuts_enabled: false },
     }),
+    localsend: LocalSendConfigSchema.default({
+      receive_directory: "",
+      auto_accept_paired: false,
+      offer_timeout_seconds: 60,
+    }),
   })
   .strict();
 
 export type DaemonConfig = z.infer<typeof DaemonConfigSchema>;
 export type ShareConfig = z.infer<typeof ShareConfigSchema>;
 export type QuickShareConfig = z.infer<typeof QuickShareConfigSchema>;
+export type LocalSendConfig = z.infer<typeof LocalSendConfigSchema>;
 
 /** Defaults used when no configuration file exists. */
 export function defaultDaemonConfig(): DaemonConfig {

@@ -2,6 +2,7 @@
 import { isAbsolute } from "node:path";
 import { parseArgs } from "node:util";
 import { DaemonClient } from "./client/daemon-client.ts";
+import { runQuickShareCommand } from "./commands/quick-share.ts";
 import { doctorExitCode, formatDoctorReport, runDoctor } from "./doctor/doctor.ts";
 import { resolveCliPaths } from "./util/paths.ts";
 import { CLI_VERSION } from "./version.ts";
@@ -11,10 +12,11 @@ const HELP = `hyprlinkctl ${CLI_VERSION} - HyprLink command line client
 Usage: hyprlinkctl <command> [options]
 
 Commands:
-  doctor    Check platform capabilities and daemon/engine reachability
-  status    Show daemon status (requires a running hyprlinkd)
-  version   Print the version
-  help      Show this help
+  doctor         Check platform capabilities and daemon/engine reachability
+  status         Show daemon status (requires a running hyprlinkd)
+  quick-share    Send clipboard/screenshot/recent download to the default peer
+  version        Print the version
+  help           Show this help
 
 Run 'hyprlinkctl <command> --help' for command options.
 `;
@@ -156,6 +158,8 @@ export async function main(argv: string[]): Promise<number> {
       return await runDoctorCommand(rest);
     case "status":
       return await runStatusCommand(rest);
+    case "quick-share":
+      return await runQuickShareCommand(rest);
     default:
       process.stderr.write(`hyprlinkctl: unknown command: ${command}\n\n${HELP}`);
       return 2;

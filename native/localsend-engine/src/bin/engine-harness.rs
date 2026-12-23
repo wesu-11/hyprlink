@@ -264,7 +264,7 @@ async fn handle_command(handle: &EngineHandle, line: &str) -> CommandOutcome {
     match command {
         "help" => {
             println!(
-                "commands:\n  status\n  devices\n  discover <ip> <port>\n  send <fingerprint> <path>...\n  send-ip <ip> <port> <path>...\n  offers\n  accept <requestId> [fileId...]\n  decline <requestId>\n  transfers\n  cancel <transferId>\n  refresh\n  quit"
+                "commands:\n  status\n  devices\n  discover <ip> <port>\n  pair <fingerprint>\n  send <fingerprint> <path>...\n  send-ip <ip> <port> <path>...\n  offers\n  accept <requestId> [fileId...]\n  decline <requestId>\n  transfers\n  cancel <transferId>\n  refresh\n  quit"
             );
         }
         "status" => println!(
@@ -314,10 +314,20 @@ async fn handle_command(handle: &EngineHandle, line: &str) -> CommandOutcome {
             handle.refresh_discovery();
             println!("[harness] discovery refresh requested");
         }
+        "pair" => {
+            // Explicit first-contact trust: only a discovered, TLS-verified
+            // fingerprint can be paired.
+            let fingerprint = parts.next().unwrap_or("");
+            match handle.pair_device(fingerprint) {
+                Ok(paired) => println!("[harness] paired={paired}"),
+                Err(error) => println!("[harness] pair failed: {error:#}"),
+            }
+        }
         "send" | "send-ip" => {
             let target = if command == "send" {
                 let fingerprint = parts.next().unwrap_or("").to_string();
                 SendTargetParams {
+                    require_paired: false,
                     fingerprint: Some(fingerprint),
                     host: None,
                     port: None,
@@ -327,6 +337,7 @@ async fn handle_command(handle: &EngineHandle, line: &str) -> CommandOutcome {
                 let port = parts.next().and_then(|port| port.parse::<u16>().ok());
                 match port {
                     Some(port) => SendTargetParams {
+                        require_paired: false,
                         fingerprint: None,
                         host: Some(host),
                         port: Some(port),

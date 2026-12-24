@@ -38,6 +38,8 @@ export class TokenBucketRateLimiter {
   /** Consumes one token; false when the bucket is empty. */
   tryConsume(key: string, cost = 1): boolean {
     const now = this.#now();
+    // First prune expired/full buckets to free slots before evicting.
+    this.prune();
     let bucket = this.#buckets.get(key);
     if (bucket === undefined) {
       if (this.#buckets.size >= this.#maxKeys) {

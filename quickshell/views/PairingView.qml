@@ -42,7 +42,15 @@ ScrollColumn {
         return device.permissions.indexOf(permission) !== -1;
     }
 
-    function setPermission(device, permission, granted) {
+    var lastPermissionToggleMs = 0;
+
+function setPermission(device, permission, granted) {
+        const now = Date.now();
+        if (now - lastPermissionToggleMs < 300) {
+            setMessage("Wait — please wait before toggling permissions again", true);
+            return;
+        }
+        lastPermissionToggleMs = now;
         const next = device.permissions.filter(function(entry) { return entry !== permission; });
         if (granted) next.push(permission);
         root.daemon.setPhonePermissions(device.deviceId, next).then(function() {

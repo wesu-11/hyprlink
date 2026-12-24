@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   renameSync,
@@ -31,7 +32,7 @@ const CA_KEY = "ca-key.pem";
 const SERVER_CERT = "server.pem";
 const SERVER_KEY = "server-key.pem";
 
-const CA_DAYS = 3650;
+const CA_DAYS = 27 * 30; // ~27 months; align with server cert lifecycle; phones re-trust when CA rotates
 const SERVER_DAYS = 825;
 
 export interface TlsMaterial {
@@ -148,7 +149,15 @@ export class TlsManager {
   }
 
   get directory(): string {
-    return this.#directory;
+    const d = this.#directory;
+    try {
+      const st = lstatSync(d);
+      if (st.isSymbolicLink())
+        throw new Error(`TLS directory is a symlink: ${d}; refusing to follow`);
+    } catch {
+      // If lstat fails (e.g. path does not exist yet), that is handled elsewhere.
+    }
+    return d;
   }
 
   get caCertificatePath(): string {

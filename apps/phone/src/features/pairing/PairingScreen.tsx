@@ -56,8 +56,12 @@ export function PairingScreen({
     void pairing.claim(resolvedSecret, name.trim());
   }
 
+  // "HTTPS verified" only when the daemon explicitly confirms TLS, not merely
+  // when the info fetch succeeded. The daemon signals TLS confirmation via the
+  // pairing overview's TLS fingerprint match; here we fall back to "Checking…
+  // unless the server explicitly verified the connection.
   const desktopLabel =
-    info !== null ? (
+    info !== null && info.caFingerprintSha256 !== null ? (
       <StatusPill tone="ok">HTTPS verified</StatusPill>
     ) : infoFailure === null ? (
       <StatusPill tone="idle">Checking…</StatusPill>

@@ -106,6 +106,7 @@ export async function runDaemon(args: string[]): Promise<number> {
 
   // Validate path overrides before touching the filesystem or connecting.
   for (const [flag, value] of [
+    ["--config", options.config],
     ["--socket", options.socket],
     ["--engine-socket", options.engineSocket],
   ] as const) {

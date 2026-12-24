@@ -43,6 +43,8 @@ interface ClaimRecord {
   device: PhoneDevice | null;
   /** Undelivered credential; cleared as soon as the phone polls it. */
   token: string | null;
+  /** Source IP that created this claim; validated on each poll. */
+  remoteKey: string;
 }
 
 export interface PairingManagerOptions {
@@ -164,11 +166,11 @@ export class PairingManager {
       this.#challenges.delete(matched.challengeId);
       throw new RequestError("PAIRING_EXPIRED", "the pairing challenge expired");
     }
-    this.#challenges.delete(matched.challengeId);
 
     if (this.#claims.size >= this.#maxClaims) {
       throw new RequestError("PAIRING_BUSY", "too many pending pairing requests");
     }
+    this.#challenges.delete(matched.challengeId);
     const claim: ClaimRecord = {
       claimId: `clm_${randomBytes(16).toString("hex")}`,
       challengeId: matched.challengeId,
@@ -179,6 +181,7 @@ export class PairingManager {
       status: "pending",
       device: null,
       token: null,
+      remoteKey: input.remoteKey,
     };
     this.#claims.set(claim.claimId, claim);
     this.#logger.info("pairing claim pending", {
@@ -243,6 +246,11 @@ export class PairingManager {
     const claim = this.#claims.get(claimId);
     if (claim === undefined) {
       throw new RequestError("PAIRING_INVALID", "unknown or expired pairing request");
+    }
+    // Origin binding: ensure the poll originates from the same remote key
+    // that created the claim, preventing cross-device claim hijacking.
+    if (claim.remoteKey !== remoteKey) {
+      throw new RequestError("PAIRING_INVALID", "pairing status request from untrusted origin");
     }
     if (claim.expiresAtMs <= this.#now()) {
       this.expire();

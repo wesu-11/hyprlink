@@ -209,7 +209,7 @@ const CONTENT_TYPES: Record<string, string> = {
 };
 
 const CSP =
-  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'";
+  "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; object-src 'none'";
 
 export class PhoneHttpServer {
   readonly #options: PhoneHttpServerOptions;
@@ -593,6 +593,10 @@ export class PhoneHttpServer {
     headers.set("cross-origin-resource-policy", "same-origin");
     headers.set("cross-origin-opener-policy", "same-origin");
     headers.set("permissions-policy", "camera=(), microphone=(), geolocation=()");
+    // HSTS: tell browsers to only connect via HTTPS for the next year.
+    // The daemon serves HTTPS only; HSTS prevents downgrade attacks if a
+    // client ever accesses via HTTP.
+    headers.set("strict-transport-security", "max-age=31536000; includeSubDomains; preload");
     return headers;
   }
 

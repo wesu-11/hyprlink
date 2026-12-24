@@ -92,7 +92,9 @@ ScrollColumn {
         return device.channels[0].host + ":" + device.channels[0].port;
     }
 
-    function setMessage(text, isError) {
+    var lastPermissionToggleMs = 0;
+
+function setMessage(text, isError) {
         root.message = text;
         root.messageIsError = isError;
     }

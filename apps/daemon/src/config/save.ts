@@ -23,6 +23,17 @@ export function serializeConfig(config: DaemonConfig): string {
   const parsed = DaemonConfigSchema.parse(config);
   const string = (value: string): string => JSON.stringify(value);
   const lines: string[] = [
+    "[phone]",
+    `enabled = ${String(parsed.phone.enabled)}`,
+    `bind_address = ${string(parsed.phone.bind_address)}`,
+    `port = ${String(parsed.phone.port)}`,
+    `public_host = ${string(parsed.phone.public_host)}`,
+    `static_dir = ${string(parsed.phone.static_dir)}`,
+    "",
+    "[hyprland]",
+    `actions_enabled = ${String(parsed.hyprland.actions_enabled)}`,
+    `dispatch_mode = ${string(parsed.hyprland.dispatch_mode)}`,
+    "",
     "[share]",
     `screenshot_directory = ${string(parsed.share.screenshot_directory)}`,
     `downloads_directory = ${string(parsed.share.downloads_directory)}`,

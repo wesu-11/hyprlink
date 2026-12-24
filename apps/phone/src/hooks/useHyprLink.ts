@@ -189,8 +189,9 @@ export function useHyprLink(client?: PhoneApi): HyprLinkSession {
     if (device !== null) {
       try {
         await api.revokeSelf(device.deviceId);
+        setError(null);
       } catch {
-        // Even if the daemon is unreachable, drop all local state.
+        // Revoke failed; keep error state for UI to display, but still drop local state.
       }
     }
     setDevice(null);
@@ -198,7 +199,6 @@ export function useHyprLink(client?: PhoneApi): HyprLinkSession {
     setDesktop(null);
     setCapabilities(null);
     setConnection("offline");
-    setError(null);
   }, [api, device]);
 
   const clearError = useCallback(() => setError(null), []);

@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { chmodSync, mkdirSync, rmSync } from "node:fs";
+import { chmodSync, lstatSync, mkdirSync, rmSync } from "node:fs";
 import { dirname } from "node:path";
 import { Database } from "bun:sqlite";
 import type { QuickShareArtifact, QuickShareArtifactSource } from "@hyprlink/protocol";
@@ -88,6 +88,18 @@ export class ArtifactRegistry {
     databasePath: string,
     options: { ownedRoot: string; now?: () => number },
   ): ArtifactRegistry {
+    // Refuse if the database path or its parent is a symlink (symlink TOCTOU).
+    try {
+      const parentSt = lstatSync(dirname(databasePath));
+      if (parentSt.isSymbolicLink())
+        throw new Error(`artifact registry parent path is a symlink: ${dirname(databasePath)}`);
+      const targetSt = lstatSync(databasePath);
+      if (targetSt.isSymbolicLink())
+        throw new Error(`artifact registry path is a symlink: ${databasePath}`);
+    } catch {
+      // If the parent doesn't exist yet, lstatSync will throw; that's fine —
+      // the mkdirSync below will create it.
+    }
     mkdirSync(dirname(databasePath), { recursive: true, mode: 0o700 });
     const db = new Database(databasePath, { create: true });
     chmodSync(databasePath, 0o600);

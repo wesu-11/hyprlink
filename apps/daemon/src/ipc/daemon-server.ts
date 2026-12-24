@@ -139,6 +139,13 @@ interface MethodContext {
   socket: Bun.Socket<ClientData>;
 }
 
+/**
+ * Access control note: the daemon Unix socket is created with directory mode 0700
+ * and file mode 0600 after binding. Since hyprlinkd and all local clients run as
+ * the same desktop user, UID-based peer isolation is implicit via the file's
+ * uid/gid and operating system permission checks. No additional process-level
+ * authentication is needed because the socket is not exposed on a network interface.
+ */
 interface MethodEntry {
   params: z.ZodType;
   handle: (params: never, context: MethodContext) => unknown | Promise<unknown>;

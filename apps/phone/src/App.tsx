@@ -4,6 +4,8 @@ import { PhoneApi } from "./lib/api.ts";
 import { clearPairingHash, readPairingSecret } from "./lib/storage.ts";
 import { useHyprLink } from "./hooks/useHyprLink.ts";
 import { usePairing } from "./hooks/usePairing.ts";
+import { Brand } from "./components/Brand.tsx";
+import { Icon } from "./components/Icon.tsx";
 import { DeskView } from "./features/desk/DeskView.tsx";
 import { DeviceScreen } from "./features/devices/DeviceScreen.tsx";
 import { PairingScreen } from "./features/pairing/PairingScreen.tsx";
@@ -42,9 +44,7 @@ export function App() {
   if (session.phase === "loading") {
     return (
       <div className="screen centered">
-        <div className="brand large">
-          <span className="brand-mark">H</span> HyprLink
-        </div>
+        <Brand large />
         <p className="muted">Connecting…</p>
       </div>
     );
@@ -88,16 +88,20 @@ export function App() {
         <button
           type="button"
           className={tab === "desk" ? "tab active" : "tab"}
+          aria-current={tab === "desk" ? "page" : undefined}
           onClick={() => setTab("desk")}
         >
-          Desk
+          <Icon name="monitor" size={18} />
+          <span>Desk</span>
         </button>
         <button
           type="button"
           className={tab === "device" ? "tab active" : "tab"}
+          aria-current={tab === "device" ? "page" : undefined}
           onClick={() => setTab("device")}
         >
-          Device
+          <Icon name="layers" size={18} />
+          <span>Device</span>
         </button>
       </nav>
     </div>

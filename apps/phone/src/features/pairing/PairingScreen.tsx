@@ -4,6 +4,7 @@ import type { PhoneApi } from "../../lib/api.ts";
 import type { PairingController } from "../../hooks/usePairing.ts";
 import { loadDeviceName, saveDeviceName, secretFromInput } from "../../lib/storage.ts";
 import { describeFailure, type FailureDescription } from "../../lib/errors.ts";
+import { Brand } from "../../components/Brand.tsx";
 import { StatusPill } from "../../components/StatusPill.tsx";
 
 export interface PairingScreenProps {
@@ -11,13 +12,6 @@ export interface PairingScreenProps {
   pairing: PairingController;
   initialSecret: string | null;
   sessionError: string | null;
-}
-
-function describeError(error: unknown): string {
-  if (error instanceof TypeError) {
-    return "Cannot reach HyprLink over HTTPS. If this is the first time, install the HyprLink CA certificate on this phone.";
-  }
-  return error instanceof Error ? error.message : String(error);
 }
 
 export function PairingScreen({
@@ -62,29 +56,30 @@ export function PairingScreen({
     void pairing.claim(resolvedSecret, name.trim());
   }
 
+  const desktopLabel =
+    info !== null ? (
+      <StatusPill tone="ok">HTTPS verified</StatusPill>
+    ) : infoFailure === null ? (
+      <StatusPill tone="idle">Checking…</StatusPill>
+    ) : infoFailure.kind === "network" ? (
+      <StatusPill tone="bad">Unreachable</StatusPill>
+    ) : (
+      <StatusPill tone="warn">Server error</StatusPill>
+    );
+
   return (
     <div className="screen pairing">
       <header className="pairing-head">
-        <div className="brand large">
-          <span className="brand-mark">H</span> HyprLink
-        </div>
+        <Brand large />
         <p className="muted">
           Pair this phone with the HyprLink daemon on your desktop.
         </p>
       </header>
 
-      <div className="card stack">
+      <section className="card stack" aria-label="Desktop connection">
         <div className="row space-between">
           <span className="section-label">Desktop</span>
-          {info !== null ? (
-            <StatusPill tone="ok">HTTPS verified</StatusPill>
-          ) : infoFailure === null ? (
-            <StatusPill tone="idle">Checking…</StatusPill>
-          ) : infoFailure.kind === "network" ? (
-            <StatusPill tone="bad">Unreachable</StatusPill>
-          ) : (
-            <StatusPill tone="warn">Server error</StatusPill>
-          )}
+          {desktopLabel}
         </div>
         {info !== null ? (
           <>
@@ -92,8 +87,8 @@ export function PairingScreen({
               <span>Server</span>
               <strong>{info.serverName}</strong>
             </div>
-            <div className="kv">
-              <span>CA fingerprint</span>
+            <div className="kv-block">
+              <span>CA fingerprint (SHA-256)</span>
               <code className="fingerprint">{info.caFingerprintSha256}</code>
             </div>
             <p className="hint">
@@ -103,7 +98,9 @@ export function PairingScreen({
           </>
         ) : infoFailure !== null ? (
           <div className="stack">
-            <p className="error">{infoFailure.message}</p>
+            <p className="error" role="alert">
+              {infoFailure.message}
+            </p>
             <button
               type="button"
               className="button ghost"
@@ -112,15 +109,19 @@ export function PairingScreen({
               Retry connection
             </button>
           </div>
-        ) : null}
+        ) : (
+          <p className="hint">Checking the desktop certificate…</p>
+        )}
         {sessionError !== null && infoFailure === null ? (
-          <p className="error">{sessionError}</p>
+          <p className="error" role="alert">
+            {sessionError}
+          </p>
         ) : null}
-      </div>
+      </section>
 
       {busy ? (
-        <div className="card stack">
-          <div className="row">
+        <section className="card stack" aria-live="polite">
+          <div className="row" role="status">
             <span className="spinner" aria-hidden="true" />
             <strong>
               {pairing.status === "claiming"
@@ -135,14 +136,14 @@ export function PairingScreen({
           <button type="button" className="button ghost" onClick={pairing.reset}>
             Cancel
           </button>
-        </div>
+        </section>
       ) : failed ? (
-        <div className="card stack">
+        <section className="card stack" role="alert">
           <p className="error">{pairing.error ?? "Pairing failed."}</p>
           <button type="button" className="button" onClick={pairing.reset}>
             Try again
           </button>
-        </div>
+        </section>
       ) : (
         <form className="card stack" onSubmit={submit}>
           <label className="field">
@@ -166,7 +167,7 @@ export function PairingScreen({
             />
           </label>
           {secret.length > 0 && resolvedSecret === null ? (
-            <p className="hint">That does not look like a valid pairing link.</p>
+            <p className="error">That does not look like a valid pairing link.</p>
           ) : null}
           <button
             type="submit"

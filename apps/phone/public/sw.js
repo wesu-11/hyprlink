@@ -4,7 +4,7 @@
 // available offline, but a stale cached UI is never preferred over a fresh
 // one. API responses (state, pairing, tokens) are never cached.
 
-const CACHE = "hyprlink-shell-v1";
+const CACHE = "hyprlink-shell-v2";
 const SHELL = [
   "/",
   "/main.js",

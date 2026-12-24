@@ -1,6 +1,7 @@
 import { useState } from "react";
 import type { DevicePermission, PhoneCapabilities, PhoneDevice } from "@hyprlink/protocol";
 import type { ConnectionStatus } from "../../hooks/useHyprLink.ts";
+import { Brand } from "../../components/Brand.tsx";
 import { StatusPill } from "../../components/StatusPill.tsx";
 
 export interface DeviceScreenProps {
@@ -28,54 +29,86 @@ export function DeviceScreen({
 }: DeviceScreenProps) {
   const [confirming, setConfirming] = useState(false);
 
+  const connectionLabel =
+    connection === "online" ? (
+      <StatusPill tone="ok">Live</StatusPill>
+    ) : connection === "connecting" ? (
+      <StatusPill tone="warn">Connecting</StatusPill>
+    ) : (
+      <StatusPill tone="bad">Offline</StatusPill>
+    );
+
   return (
     <div className="stack-lg">
       <header className="topbar">
-        <div className="brand">
-          <span className="brand-mark">H</span> This phone
+        <Brand />
+        <div className="topbar-status" aria-live="polite">
+          {connectionLabel}
         </div>
-        {connection === "online" ? (
-          <StatusPill tone="ok">Live</StatusPill>
-        ) : (
-          <StatusPill tone="bad">Offline</StatusPill>
-        )}
       </header>
 
-      <section className="card stack">
-        <div className="row space-between">
-          <div>
-            <h2>{device.name}</h2>
-            <div className="mono small muted">{device.deviceId}</div>
+      <section className="card stack" aria-labelledby="device-identity-heading">
+        <div className="card-head">
+          <div className="stack-tight">
+            <span className="section-label">This phone</span>
+            <h2 id="device-identity-heading" className="card-title">
+              {device.name}
+            </h2>
+            <div className="mono small muted device-id">{device.deviceId}</div>
           </div>
-          <StatusPill tone="ok">paired</StatusPill>
+          <StatusPill tone="ok">Paired</StatusPill>
         </div>
-        {device.model !== null ? (
+        <div className="kv-list">
+          {device.model !== null ? (
+            <div className="kv">
+              <span>Model</span>
+              <strong>{device.model}</strong>
+            </div>
+          ) : null}
           <div className="kv">
-            <span>Model</span>
-            <strong>{device.model}</strong>
+            <span>Pairing status</span>
+            <strong>Paired on this browser</strong>
           </div>
-        ) : null}
-        <div className="kv">
-          <span>Paired</span>
-          <strong>{formatTime(device.createdAtEpochMs)}</strong>
-        </div>
-        <div className="kv">
-          <span>Last seen</span>
-          <strong>{formatTime(device.lastSeenEpochMs)}</strong>
+          <div className="kv">
+            <span>Paired</span>
+            <strong>{formatTime(device.createdAtEpochMs)}</strong>
+          </div>
+          <div className="kv">
+            <span>Last seen</span>
+            <strong>{formatTime(device.lastSeenEpochMs)}</strong>
+          </div>
+          <div className="kv">
+            <span>Connection</span>
+            <strong>
+              {connection === "online"
+                ? "Live"
+                : connection === "connecting"
+                  ? "Connecting"
+                  : "Offline"}
+            </strong>
+          </div>
         </div>
       </section>
 
-      <section className="card stack">
-        <h2>Permissions</h2>
-        {device.permissions.map((permission) => (
-          <div key={permission} className="permission">
-            <div>
-              <strong>{PERMISSION_LABELS[permission]}</strong>
-              <div className="mono small muted">{permission}</div>
-            </div>
-            <StatusPill tone="ok">granted</StatusPill>
+      <section className="card stack" aria-labelledby="device-permissions-heading">
+        <h2 id="device-permissions-heading" className="card-title">
+          Permissions
+        </h2>
+        {device.permissions.length === 0 ? (
+          <p className="hint">No permissions are granted to this phone.</p>
+        ) : (
+          <div className="permission-list">
+            {device.permissions.map((permission) => (
+              <div key={permission} className="permission">
+                <div className="stack-tight">
+                  <strong>{PERMISSION_LABELS[permission]}</strong>
+                  <span className="mono small muted">{permission}</span>
+                </div>
+                <span className="permission-state">Granted</span>
+              </div>
+            ))}
           </div>
-        ))}
+        )}
         {capabilities !== null && capabilities.desktopActions.length > 0 ? (
           <p className="hint">
             The desktop offers {capabilities.desktopActions.length} typed actions. Every
@@ -88,31 +121,38 @@ export function DeviceScreen({
         </p>
       </section>
 
-      <section className="card stack">
-        <h2>Forget this phone</h2>
+      <section className="card stack" aria-labelledby="device-forget-heading">
+        <h2 id="device-forget-heading" className="card-title">
+          Forget this phone
+        </h2>
         <p className="hint">
           Revokes this phone's credential on the daemon immediately and closes its live
           connection. You will need to pair again to reconnect.
         </p>
         {confirming ? (
-          <div className="row gap-sm wrap">
-            <button
-              type="button"
-              className="button danger"
-              onClick={() => {
-                setConfirming(false);
-                void onLogout();
-              }}
-            >
-              Confirm forget
-            </button>
-            <button
-              type="button"
-              className="button ghost"
-              onClick={() => setConfirming(false)}
-            >
-              Cancel
-            </button>
+          <div className="confirm-box">
+            <p className="window-confirm-text">
+              Revoke this phone's credential on the desktop now?
+            </p>
+            <div className="row wrap gap-sm">
+              <button
+                type="button"
+                className="button danger"
+                onClick={() => {
+                  setConfirming(false);
+                  void onLogout();
+                }}
+              >
+                Confirm forget
+              </button>
+              <button
+                type="button"
+                className="button ghost"
+                onClick={() => setConfirming(false)}
+              >
+                Cancel
+              </button>
+            </div>
           </div>
         ) : (
           <button type="button" className="button ghost" onClick={() => setConfirming(true)}>

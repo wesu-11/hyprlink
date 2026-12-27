@@ -15,6 +15,7 @@ import {
   PairingRejectParamsSchema,
   PhoneDeviceRevokeParamsSchema,
   PhoneDeviceSetPermissionsParamsSchema,
+  Phase4InvokeParamsSchema,
   ProtocolError,
   decodeEnvelope,
   encodeEnvelope,
@@ -48,6 +49,7 @@ import {
   type PairingOverview,
   type PhoneDevice,
   type PhoneTlsInfo,
+  type Phase4InvokeResult,
   type QuickShareArtifactsResult,
   type QuickShareResult,
   type RequestEnvelope,
@@ -93,6 +95,10 @@ export interface DaemonIpcHandlers {
   settings: {
     get(): SettingsView;
     update(params: SettingsUpdateParams): Promise<SettingsView>;
+  };
+  phase4: {
+    invoke(params: { action: string; params: Record<string, unknown> }): Promise<Phase4InvokeResult>;
+    getState(): unknown;
   };
   hyprland: {
     getSnapshot(): DesktopStateSnapshot;
@@ -445,11 +451,20 @@ export class DaemonIpcServer {
             })
             .strict()
             .optional(),
+          phase4: z
+            .object({
+              inputEnabled: z.boolean().optional(),
+              powerEnabled: z.boolean().optional(),
+            })
+            .strict()
+            .optional(),
         })
         .strict()
-        .refine((value) => value.share !== undefined || value.localsend !== undefined, {
-          message: "nothing to update",
-        }),
+        .refine(
+          (value) =>
+            value.share !== undefined || value.localsend !== undefined || value.phase4 !== undefined,
+          { message: "nothing to update" },
+        ),
       (params) => handlers.settings.update(params as SettingsUpdateParams),
     );
 
@@ -458,6 +473,12 @@ export class DaemonIpcServer {
     add(DaemonMethods.HyprlandAction, DesktopActionRequestSchema, (params) =>
       hyprland.action(params),
     );
+
+    const phase4 = handlers.phase4;
+    add(DaemonMethods.Phase4Invoke, Phase4InvokeParamsSchema, (params) =>
+      phase4.invoke(params),
+    );
+    add(DaemonMethods.Phase4GetState, EMPTY_PARAMS, () => phase4.getState());
 
     const phone = handlers.phone;
     add(DaemonMethods.PhoneGetStatus, EMPTY_PARAMS, () => phone.getStatus());

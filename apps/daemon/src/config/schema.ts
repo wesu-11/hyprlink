@@ -79,6 +79,15 @@ export const PhoneConfigSchema = z
   })
   .strict();
 
+export const Phase4ConfigSchema = z
+  .object({
+    /** Remote input is disabled by default. */
+    inputEnabled: z.boolean().default(false),
+    /** Lock/suspend/restart/shutdown are opt-in for local requests. */
+    powerEnabled: z.boolean().default(false),
+  })
+  .strict();
+
 export const HyprlandConfigSchema = z
   .object({
     /** Actions stay off until the dispatch templates are smoke-tested. */
@@ -112,6 +121,7 @@ export const DaemonConfigSchema = z
       actions_enabled: false,
       dispatch_mode: "auto",
     }),
+    phase4: Phase4ConfigSchema.default({ inputEnabled: false, powerEnabled: false }),
   })
   .strict();
 
@@ -121,6 +131,7 @@ export type QuickShareConfig = z.infer<typeof QuickShareConfigSchema>;
 export type LocalSendConfig = z.infer<typeof LocalSendConfigSchema>;
 export type PhoneConfig = z.infer<typeof PhoneConfigSchema>;
 export type HyprlandConfig = z.infer<typeof HyprlandConfigSchema>;
+export type Phase4Config = z.infer<typeof Phase4ConfigSchema>;
 
 /** Defaults used when no configuration file exists. */
 export function defaultDaemonConfig(): DaemonConfig {

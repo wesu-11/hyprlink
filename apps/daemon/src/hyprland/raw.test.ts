@@ -29,7 +29,7 @@ const CLIENT = {
   hidden: false,
   at: [10, 20],
   size: [800, 600],
-  workspace: { id: 1, name: "1" },
+  workspace: { address: "1", id: 1, type: "normal", name: "1" },
   floating: false,
   pseudo: false,
   monitor: 0,
@@ -78,10 +78,46 @@ const MONITOR = {
 };
 
 describe("raw Hyprland normalization", () => {
+  // Exact Hyprland 0.57.2 shape for a special workspace: address/type/name,
+  // and NO numeric id. Normal workspaces carry id + type "normal".
+  const SPECIAL_WORKSPACE = {
+    address: "special:communication",
+    type: "special",
+    name: "special:communication",
+    monitor: "eDP-1",
+    monitorID: 0,
+    windows: 1,
+    hasfullscreen: false,
+    lastwindow: "0x55c6091693c0",
+    lastwindowtitle: "(305) Discord | @crod",
+    ispersistent: false,
+    tiledLayout: "dwindle",
+  };
+
+  const SPECIAL_CLIENT = {
+    address: "0x55c6091693c0",
+    mapped: true,
+    hidden: false,
+    at: [71, 21],
+    size: [1828, 1158],
+    workspace: { address: "special:communication", type: "special", name: "special:communication" },
+    floating: false,
+    monitor: 0,
+    class: "vesktop",
+    title: "(305) Discord | @crod",
+    initialClass: "vesktop",
+    pid: 8566,
+    pinned: false,
+    fullscreen: 0,
+    focusHistoryID: 2,
+  };
+
   test("projects workspaces onto the HyprLink model", () => {
     const [workspace] = normalizeWorkspaces([WORKSPACE]);
     expect(workspace).toEqual({
       id: 1,
+      address: "1",
+      type: "normal",
       name: "1",
       monitor: "eDP-1",
       windows: 2,
@@ -90,6 +126,67 @@ describe("raw Hyprland normalization", () => {
       lastWindowTitle: "Build Quickshell Remote — Mozilla Firefox",
       isSpecial: false,
       isPersistent: false,
+    });
+  });
+
+  test("special workspaces without numeric id project with address/type preserved (Hyprland 0.57.2)", () => {
+    const [special] = normalizeWorkspaces([SPECIAL_WORKSPACE]);
+    expect(special).toEqual({
+      id: null,
+      address: "special:communication",
+      type: "special",
+      name: "special:communication",
+      monitor: "eDP-1",
+      windows: 1,
+      hasFullscreen: false,
+      lastWindowAddress: "0x55c6091693c0",
+      lastWindowTitle: "(305) Discord | @crod",
+      isSpecial: true,
+      isPersistent: false,
+    });
+
+    // A mixed list must not invalidate the whole snapshot.
+    const all = normalizeWorkspaces([WORKSPACE, SPECIAL_WORKSPACE]);
+    expect(all.map((w) => w.name)).toEqual(["1", "special:communication"]);
+  });
+
+  test("clients on special workspaces stay visible with null workspaceId", () => {
+    const windows = normalizeWindows([CLIENT, SPECIAL_CLIENT]);
+    expect(windows).toHaveLength(2);
+    expect(windows[1]).toMatchObject({
+      address: "0x55c6091693c0",
+      workspaceId: null,
+      workspaceAddress: "special:communication",
+      workspaceType: "special",
+      workspaceName: "special:communication",
+      class: "vesktop",
+    });
+    expect(windows[0]).toMatchObject({
+      workspaceId: 1,
+      workspaceAddress: "1",
+      workspaceType: "normal",
+    });
+  });
+
+  test("normal workspaces/clients still require a numeric id", () => {
+    const noIdWorkspace = { ...WORKSPACE };
+    delete (noIdWorkspace as Record<string, unknown>)["id"];
+    expect(() => normalizeWorkspaces([noIdWorkspace])).toThrow(HyprlandParseError);
+
+    const noIdClient = {
+      ...CLIENT,
+      workspace: { address: "1", type: "normal", name: "1" },
+    };
+    expect(() => normalizeWindows([noIdClient])).toThrow(HyprlandParseError);
+  });
+
+  test("legacy negative-id specials keep their id and project as special", () => {
+    const [legacy] = normalizeWorkspaces([{ ...WORKSPACE, id: -99, name: "special:magic" }]);
+    expect(legacy).toMatchObject({
+      id: -99,
+      address: "special:magic",
+      type: "special",
+      isSpecial: true,
     });
   });
 
@@ -113,6 +210,8 @@ describe("raw Hyprland normalization", () => {
     expect(window).toMatchObject({
       address: "0x5575db6e1ee0",
       workspaceId: 1,
+      workspaceAddress: "1",
+      workspaceType: "normal",
       workspaceName: "1",
       class: "firefox",
       title: "Build Quickshell Remote",
@@ -164,13 +263,37 @@ describe("raw Hyprland normalization", () => {
       focused: true,
       activeWorkspaceId: 1,
       activeWorkspaceName: "1",
+      specialWorkspaceAddress: "-99",
+      specialWorkspaceType: "special",
       specialWorkspaceName: "special:magic",
       dpmsStatus: true,
+    });
+
+    // Hyprland 0.57 shown-special shape: address/type/name, no id.
+    const [shownSpecial] = normalizeMonitors([
+      {
+        ...MONITOR,
+        specialWorkspace: {
+          address: "special:communication",
+          type: "special",
+          name: "special:communication",
+        },
+      },
+    ]);
+    expect(shownSpecial).toMatchObject({
+      specialWorkspaceAddress: "special:communication",
+      specialWorkspaceType: "special",
+      specialWorkspaceName: "special:communication",
     });
   });
 
   test("normalizes active workspace and window", () => {
-    expect(normalizeActiveWorkspace(WORKSPACE)).toEqual({ id: 1, name: "1" });
+    expect(normalizeActiveWorkspace(WORKSPACE)).toEqual({
+      id: 1,
+      address: "1",
+      type: "normal",
+      name: "1",
+    });
     expect(normalizeActiveWindow({})).toBeNull();
     expect(normalizeActiveWindow(CLIENT)).toBe("0x5575db6e1ee0");
   });

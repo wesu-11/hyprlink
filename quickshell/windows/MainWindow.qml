@@ -20,6 +20,7 @@ FloatingWindow {
         { label: "Incoming", count: daemon.incoming.length },
         { label: "Transfers" },
         { label: "Quick share" },
+        { label: "Controls" },
         { label: "Settings" },
         { label: "Diagnostics" }
     ]
@@ -187,6 +188,7 @@ FloatingWindow {
                         IncomingView { theme: window.theme; daemon: window.daemon }
                         TransfersView { theme: window.theme; daemon: window.daemon }
                         QuickShareView { theme: window.theme; daemon: window.daemon }
+                        ControlsView { theme: window.theme; daemon: window.daemon }
                         SettingsView { theme: window.theme; daemon: window.daemon }
                         DiagnosticsView { theme: window.theme; daemon: window.daemon }
                     }

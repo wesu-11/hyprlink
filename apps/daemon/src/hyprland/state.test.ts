@@ -22,6 +22,8 @@ function health(state: HyprlandHealth["state"] = "connected"): HyprlandHealth {
 function workspace(overrides: Partial<HyprlandWorkspace> = {}): HyprlandWorkspace {
   return {
     id: 1,
+    address: "1",
+    type: "normal",
     name: "1",
     monitor: "eDP-1",
     windows: 1,
@@ -38,6 +40,8 @@ function window(overrides: Partial<HyprlandWindow> = {}): HyprlandWindow {
   return {
     address: "0xabc",
     workspaceId: 1,
+    workspaceAddress: "1",
+    workspaceType: "normal",
     workspaceName: "1",
     monitor: "0",
     class: "kitty",
@@ -72,6 +76,8 @@ function monitor(overrides: Partial<HyprlandMonitor> = {}): HyprlandMonitor {
     focused: true,
     activeWorkspaceId: 1,
     activeWorkspaceName: "1",
+    specialWorkspaceAddress: "",
+    specialWorkspaceType: "",
     specialWorkspaceName: "",
     disabled: false,
     dpmsStatus: true,

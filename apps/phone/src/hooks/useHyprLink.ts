@@ -4,6 +4,7 @@ import {
   type DesktopStateSnapshot,
   type PhoneCapabilities,
   type PhoneDevice,
+  type PresenterTimer,
 } from "@hyprlink/protocol";
 import { ApiError, PhoneApi, webSocketUrl } from "../lib/api.ts";
 import { describeFailure } from "../lib/errors.ts";
@@ -25,6 +26,7 @@ export interface HyprLinkSession {
   device: PhoneDevice | null;
   capabilities: PhoneCapabilities | null;
   desktop: DesktopStateSnapshot | null;
+  presenter: PresenterTimer | null;
   connection: ConnectionStatus;
   error: string | null;
   refresh(): void;
@@ -42,6 +44,7 @@ export function useHyprLink(client?: PhoneApi): HyprLinkSession {
   const [device, setDevice] = useState<PhoneDevice | null>(null);
   const [capabilities, setCapabilities] = useState<PhoneCapabilities | null>(null);
   const [desktop, setDesktop] = useState<DesktopStateSnapshot | null>(null);
+  const [presenter, setPresenter] = useState<PresenterTimer | null>(null);
   const [connection, setConnection] = useState<ConnectionStatus>("offline");
   const [error, setError] = useState<string | null>(null);
   const [nonce, setNonce] = useState(0);
@@ -108,11 +111,15 @@ export function useHyprLink(client?: PhoneApi): HyprLinkSession {
           });
           break;
         }
+        case "presenter.changed":
+          setPresenter(message.data.presenter);
+          break;
         case "session.revoked":
           socket?.close();
           setDevice(null);
           setPhase("unpaired");
           setDesktop(null);
+          setPresenter(null);
           setCapabilities(null);
           setError("This phone was unpaired from the desktop.");
           break;
@@ -197,11 +204,12 @@ export function useHyprLink(client?: PhoneApi): HyprLinkSession {
     setDevice(null);
     setPhase("unpaired");
     setDesktop(null);
+    setPresenter(null);
     setCapabilities(null);
     setConnection("offline");
   }, [api, device]);
 
   const clearError = useCallback(() => setError(null), []);
 
-  return { phase, device, capabilities, desktop, connection, error, refresh, logout, clearError };
+  return { phase, device, capabilities, desktop, presenter, connection, error, refresh, logout, clearError };
 }

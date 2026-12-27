@@ -86,6 +86,10 @@ function makeHandlers(socketPath: string): DaemonIpcHandlers {
     localsend: true,
     quickshellIpc: true,
     input: false,
+    displayNightLight: false, // capability-detected
+    externalMonitorBrightness: false, // capability-detected
+    scenesEnabled: false, // capability-detected
+    powerEnabled: false, // per-device permission, default off
     clipboard: true,
     screenshot: true,
   });
@@ -152,6 +156,7 @@ function makeHandlers(socketPath: string): DaemonIpcHandlers {
           localShortcutsEnabled: false,
         },
         localsend: { receiveDir: "/tmp/receive", autoAcceptPaired: false, offerTimeoutSecs: 60 },
+        phase4: { inputEnabled: false, powerEnabled: false },
       }),
       update: async () => ({
         share: {
@@ -161,6 +166,7 @@ function makeHandlers(socketPath: string): DaemonIpcHandlers {
           localShortcutsEnabled: true,
         },
         localsend: { receiveDir: "/tmp/receive", autoAcceptPaired: false, offerTimeoutSecs: 60 },
+        phase4: { inputEnabled: false, powerEnabled: false },
       }),
     },
     hyprland: {
@@ -210,6 +216,16 @@ function makeHandlers(socketPath: string): DaemonIpcHandlers {
         createdAtEpochMs: 0,
         lastSeenEpochMs: null,
         permissions,
+      }),
+    },
+    phase4: {
+      invoke: async () => ({ action: "presenter.start", ok: true, data: {} }),
+      getState: () => ({
+        input: { available: false, emergencyDisabled: false },
+        audio: { available: false },
+        display: { builtinBrightness: false, externalMonitor: false, nightLight: false },
+        power: { available: false },
+        presenter: { state: "stopped", elapsedMs: 0, startTimeMs: null, pausedAtMs: null },
       }),
     },
   };

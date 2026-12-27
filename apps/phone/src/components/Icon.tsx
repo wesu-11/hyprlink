@@ -3,6 +3,8 @@ import type { SVGProps } from "react";
 export type IconName =
   | "monitor"
   | "layers"
+  | "sliders"
+  | "keyboard"
   | "chevron-up"
   | "chevron-down"
   | "focus"
@@ -45,6 +47,19 @@ export function Icon({
           <rect x="3" y="4" width="18" height="13" rx="2" />
           <path d="M8 20h8" />
           <path d="M12 17v3" />
+        </>
+      ) : null}
+      {name === "sliders" ? (
+        <>
+          <path d="M4 8h10M18 8h2M4 16h4M12 16h8" />
+          <circle cx="16" cy="8" r="2" />
+          <circle cx="10" cy="16" r="2" />
+        </>
+      ) : null}
+      {name === "keyboard" ? (
+        <>
+          <rect x="2" y="6" width="20" height="12" rx="2" />
+          <path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10" />
         </>
       ) : null}
       {name === "layers" ? (

@@ -73,11 +73,20 @@ export class DesktopState {
       activeWorkspaceId: this.#activeWorkspaceId,
       activeWorkspaceName: this.#activeWorkspaceName,
       focusedWindowAddress: this.#focusedWindowAddress,
+      // Normal workspaces sort by numeric id; specials (id may be null on
+      // Hyprland 0.57) sort after them by address/name.
       workspaces: [...this.#workspaces.values()].sort(
-        (left, right) => left.id - right.id || left.name.localeCompare(right.name),
+        (left, right) =>
+          (left.id ?? Number.MAX_SAFE_INTEGER) - (right.id ?? Number.MAX_SAFE_INTEGER) ||
+          left.address.localeCompare(right.address) ||
+          left.name.localeCompare(right.name),
       ),
       windows: [...this.#windows.values()].sort(
-        (left, right) => left.workspaceId - right.workspaceId || left.address.localeCompare(right.address),
+        (left, right) =>
+          (left.workspaceId ?? Number.MAX_SAFE_INTEGER) -
+            (right.workspaceId ?? Number.MAX_SAFE_INTEGER) ||
+          left.workspaceAddress.localeCompare(right.workspaceAddress) ||
+          left.address.localeCompare(right.address),
       ),
       monitors: [...this.#monitors.values()].sort((left, right) => left.id - right.id),
       updatedAtEpochMs: this.#updatedAtEpochMs,
@@ -95,7 +104,7 @@ export class DesktopState {
       workspaces: HyprlandWorkspace[];
       windows: HyprlandWindow[];
       monitors: HyprlandMonitor[];
-      activeWorkspace: { id: number; name: string } | null;
+      activeWorkspace: { id: number | null; name: string } | null;
       focusedWindowAddress: string | null;
     },
     health?: HyprlandHealth,

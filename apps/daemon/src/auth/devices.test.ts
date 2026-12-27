@@ -54,7 +54,7 @@ describe("DeviceStore", () => {
     expect(updated.permissions).toEqual(["desktop.actions", "state.read"]);
     expect(store.get(device.deviceId)?.permissions).toContain("desktop.actions");
     expect(() =>
-      store.setPermissions(device.deviceId, ["power"] as unknown as ["state.read"]),
+      store.setPermissions(device.deviceId, ["invalid.permission"] as unknown as ["state.read"]),
     ).toThrow();
     store.close();
   });

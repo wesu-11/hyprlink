@@ -10,4 +10,5 @@ export * from "./settings.ts";
 export * from "./quick-share.ts";
 export * from "./paths.ts";
 export * from "./hyprland.ts";
+export * from "./phase4.ts";
 export * from "./phone.ts";

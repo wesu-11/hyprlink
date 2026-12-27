@@ -986,7 +986,7 @@ input:focus-visible {
   transform: translateX(-50%);
   width: min(calc(100% - 32px), 440px);
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(4, 1fr);
   gap: 6px;
   padding: 6px;
   background: var(--surface);
@@ -1075,4 +1075,25 @@ input:focus-visible {
     animation: none;
     border-top-color: var(--text);
   }
+}
+
+/* ---------- Phase 4 touchpad / key grid ---------- */
+
+.touchpad {
+  min-height: 180px;
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  background: var(--surface-3);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: crosshair;
+}
+
+.key-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
 }

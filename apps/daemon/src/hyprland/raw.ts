@@ -24,8 +24,23 @@ export class HyprlandParseError extends Error {
   }
 }
 
+/**
+ * Hyprland 0.57 workspace references carry `address` + `type`; special
+ * workspaces omit `id` entirely (normal ones always have it). Older
+ * payloads may carry only `id`/`name`, and older specials used negative
+ * ids — all shapes are normalized by {@link workspaceRefOf}.
+ */
+interface RawWorkspaceRef {
+  address?: string | undefined;
+  id?: number | undefined;
+  type?: string | undefined;
+  name: string;
+}
+
 const RawWorkspaceSchema = z.object({
-  id: z.number().int(),
+  address: z.string().max(256).optional(),
+  id: z.number().int().optional(),
+  type: z.string().max(32).optional(),
   name: z.string().min(1).max(256),
   monitor: z.string().max(256).optional(),
   windows: z.number().int().nonnegative().optional(),
@@ -37,7 +52,12 @@ const RawWorkspaceSchema = z.object({
 
 const RawClientSchema = z.object({
   address: z.string().max(32),
-  workspace: z.object({ id: z.number().int(), name: z.string().min(1).max(256) }),
+  workspace: z.object({
+    address: z.string().max(256).optional(),
+    id: z.number().int().optional(),
+    type: z.string().max(32).optional(),
+    name: z.string().min(1).max(256),
+  }),
   monitor: z.number().int().optional(),
   class: z.string().max(2048).optional(),
   initialClass: z.string().max(2048).optional(),
@@ -64,16 +84,28 @@ const RawMonitorSchema = z.object({
   y: z.number().int(),
   scale: z.number().positive(),
   focused: z.boolean(),
-  activeWorkspace: z.object({ id: z.number().int(), name: z.string().max(256) }),
+  activeWorkspace: z.object({
+    address: z.string().max(256).optional(),
+    id: z.number().int().optional(),
+    type: z.string().max(32).optional(),
+    name: z.string().max(256),
+  }),
   specialWorkspace: z
-    .object({ id: z.number().int().optional(), name: z.string().max(256) })
+    .object({
+      address: z.string().max(256).optional(),
+      id: z.number().int().optional(),
+      type: z.string().max(32).optional(),
+      name: z.string().max(256),
+    })
     .optional(),
   disabled: z.boolean().optional(),
   dpmsStatus: z.boolean().optional(),
 });
 
 const RawActiveWorkspaceSchema = z.object({
-  id: z.number().int(),
+  address: z.string().max(256).optional(),
+  id: z.number().int().optional(),
+  type: z.string().max(32).optional(),
   name: z.string().min(1).max(256),
 });
 
@@ -107,20 +139,59 @@ function clip(value: string, max: number): string {
   return value.length > max ? value.slice(0, max) : value;
 }
 
+/**
+ * Normalizes a raw workspace reference (workspace entry, client workspace,
+ * monitor workspace, activeworkspace).
+ *
+ * Special detection, in order: explicit `type: "special"`, the
+ * `special:` name prefix, or a negative legacy id. Normal workspaces
+ * MUST carry a numeric id — missing one is a parse error, never guessed.
+ * Special workspaces may omit id (Hyprland 0.57) and keep a legacy
+ * negative id when present. `address` falls back to the id as string,
+ * then to the name (specials are addressed by name).
+ */
+function workspaceRefOf(ref: RawWorkspaceRef, label: string): {
+  id: number | null;
+  address: string;
+  type: "normal" | "special";
+  name: string;
+} {
+  const isSpecial =
+    ref.type === "special" || ref.name.startsWith("special:") || (ref.id !== undefined && ref.id < 0);
+  if (!isSpecial && ref.id === undefined) {
+    throw new HyprlandParseError(`${label}: normal workspace ${JSON.stringify(ref.name)} has no numeric id`);
+  }
+  let address = ref.address !== undefined && ref.address !== "" ? ref.address : undefined;
+  if (address === undefined) {
+    address = ref.id !== undefined ? String(ref.id) : ref.name;
+  } else if (isSpecial && ref.name.startsWith("special:") && !address.startsWith("special")) {
+    // Stale/derived addresses (e.g. fixtures) must not shadow the real one.
+    address = ref.name;
+  }
+  return {
+    id: ref.id ?? null,
+    address: clip(address, 256),
+    type: isSpecial ? "special" : "normal",
+    name: ref.name,
+  };
+}
+
 export function normalizeWorkspaces(raw: unknown): HyprlandWorkspace[] {
   const entries = parseArray(RawWorkspaceSchema, raw, "workspaces", 128);
   return entries.map((entry) => {
     const lastWindow = normalizeAddress(entry.lastwindow);
-    const isSpecial = entry.name.startsWith("special") || entry.id < 0;
+    const ref = workspaceRefOf(entry, "workspaces");
     const parsed = HyprlandWorkspaceSchema.safeParse({
-      id: entry.id,
+      id: ref.id,
+      address: ref.address,
+      type: ref.type,
       name: entry.name,
       monitor: entry.monitor ?? "",
       windows: entry.windows ?? 0,
       hasFullscreen: entry.hasfullscreen ?? false,
       lastWindowAddress: lastWindow,
       lastWindowTitle: clip(entry.lastwindowtitle ?? "", 1024),
-      isSpecial,
+      isSpecial: ref.type === "special",
       isPersistent: entry.ispersistent ?? false,
     });
     if (!parsed.success) {
@@ -138,9 +209,12 @@ export function normalizeWindows(raw: unknown): HyprlandWindow[] {
     }
     const [x, y] = entry.at ?? [0, 0];
     const [width, height] = entry.size ?? [0, 0];
+    const wsRef = workspaceRefOf(entry.workspace, `client ${entry.address}`);
     const parsed = HyprlandWindowSchema.safeParse({
       address: entry.address,
-      workspaceId: entry.workspace.id,
+      workspaceId: wsRef.id,
+      workspaceAddress: wsRef.address,
+      workspaceType: wsRef.type,
       workspaceName: entry.workspace.name,
       monitor: entry.monitor === undefined ? "" : String(entry.monitor),
       class: clip(entry.class ?? "", 512),
@@ -168,6 +242,21 @@ export function normalizeWindows(raw: unknown): HyprlandWindow[] {
 export function normalizeMonitors(raw: unknown): HyprlandMonitor[] {
   const entries = parseArray(RawMonitorSchema, raw, "monitors", 32);
   return entries.map((entry) => {
+    // Monitor workspace refs may be empty placeholders ("") when no special
+    // workspace is shown; only the active one must resolve to a real ref.
+    const activeRef =
+      entry.activeWorkspace.id === undefined &&
+      entry.activeWorkspace.name === "" &&
+      (entry.activeWorkspace.address === undefined || entry.activeWorkspace.address === "")
+        ? { id: null, address: "", name: "" }
+        : workspaceRefOf(entry.activeWorkspace, `monitor ${entry.name} activeWorkspace`);
+    const specialName = entry.specialWorkspace?.name ?? "";
+    const specialType =
+      entry.specialWorkspace?.type === "special" || entry.specialWorkspace?.type === "normal"
+        ? entry.specialWorkspace.type
+        : specialName === ""
+          ? ""
+          : "special";
     const parsed = HyprlandMonitorSchema.safeParse({
       id: entry.id,
       name: entry.name,
@@ -179,12 +268,12 @@ export function normalizeMonitors(raw: unknown): HyprlandMonitor[] {
       y: entry.y,
       scale: entry.scale,
       focused: entry.focused,
-      activeWorkspaceId: entry.activeWorkspace.id,
+      activeWorkspaceId: activeRef.id,
       activeWorkspaceName:
-        entry.activeWorkspace.name === ""
-          ? String(entry.activeWorkspace.id)
-          : entry.activeWorkspace.name,
-      specialWorkspaceName: entry.specialWorkspace?.name ?? "",
+        activeRef.name === "" ? (activeRef.address !== "" ? activeRef.address : String(activeRef.id ?? "")) : activeRef.name,
+      specialWorkspaceAddress: entry.specialWorkspace?.address ?? "",
+      specialWorkspaceType: specialType,
+      specialWorkspaceName: specialName,
       disabled: entry.disabled ?? false,
       dpmsStatus: entry.dpmsStatus ?? true,
     });
@@ -195,10 +284,15 @@ export function normalizeMonitors(raw: unknown): HyprlandMonitor[] {
   });
 }
 
-export function normalizeActiveWorkspace(raw: unknown): { id: number; name: string } {
+export function normalizeActiveWorkspace(raw: unknown): {
+  id: number | null;
+  address: string;
+  type: "normal" | "special";
+  name: string;
+} {
   const parsed = RawActiveWorkspaceSchema.safeParse(raw);
   if (!parsed.success) throw new HyprlandParseError("activeworkspace: invalid payload");
-  return parsed.data;
+  return workspaceRefOf(parsed.data, "activeworkspace");
 }
 
 export function normalizeActiveWindow(raw: unknown): string | null {
@@ -219,6 +313,6 @@ export interface NormalizedDesktop {
   workspaces: HyprlandWorkspace[];
   windows: HyprlandWindow[];
   monitors: HyprlandMonitor[];
-  activeWorkspace: { id: number; name: string } | null;
+  activeWorkspace: { id: number | null; address: string; type: "normal" | "special"; name: string } | null;
   focusedWindowAddress: string | null;
 }

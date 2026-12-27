@@ -14,6 +14,8 @@ export interface DeviceScreenProps {
 const PERMISSION_LABELS: Record<DevicePermission, string> = {
   "state.read": "View desktop state",
   "desktop.actions": "Control workspaces and windows",
+  "power": "Control power and audio",
+  "input": "Remote pointer and keyboard",
 };
 
 function formatTime(value: number | null): string {

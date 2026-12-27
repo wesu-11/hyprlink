@@ -42,9 +42,9 @@ ScrollColumn {
         return device.permissions.indexOf(permission) !== -1;
     }
 
-    var lastPermissionToggleMs = 0;
+    property double lastPermissionToggleMs: 0
 
-function setPermission(device, permission, granted) {
+    function setPermission(device, permission, granted) {
         const now = Date.now();
         if (now - lastPermissionToggleMs < 300) {
             setMessage("Wait — please wait before toggling permissions again", true);
@@ -481,6 +481,26 @@ function setPermission(device, permission, granted) {
                         label: "Control workspaces and windows"
                         checked: root.hasPermission(modelData, "desktop.actions")
                         onToggled: function(value) { root.setPermission(modelData, "desktop.actions", value); }
+                    }
+		    
+ 		                        ThemedToggle {
+                        Layout.fillWidth: true
+                        theme: root.theme
+                        label: "Remote input"
+                        checked: root.hasPermission(modelData, "input")
+                        onToggled: function(value) {
+                            root.setPermission(modelData, "input", value);
+                        }
+                    }
+
+                    ThemedToggle {
+                        Layout.fillWidth: true
+                        theme: root.theme
+                        label: "Power actions"
+                        checked: root.hasPermission(modelData, "power")
+                        onToggled: function(value) {
+                            root.setPermission(modelData, "power", value);
+                        }
                     }
 
                     RowLayout {

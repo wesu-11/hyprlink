@@ -128,6 +128,7 @@ export function buildDispatchSequence(
     case "window.toggleFullscreen":
       return [`fullscreen 0,address:${assertAddress(request.args.address)}`];
   }
+  return []
 }
 
 export interface HyprlandActionServiceOptions {
@@ -181,7 +182,8 @@ export class HyprlandActionService {
     if (this.#ipc.health.state !== "connected") {
       throw new RequestError("HYPRLAND_UNAVAILABLE", "Hyprland IPC is not connected");
     }
-    if ("address" in request.args && !context.windowExists(request.args.address)) {
+    const _args: Record<string, unknown> = request.args as Record<string, unknown>;
+    if ("address" in _args && !context.windowExists(_args.address as string)) {
       throw new RequestError("WINDOW_NOT_FOUND", "the window is not open any more");
     }
 

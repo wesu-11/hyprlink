@@ -8,14 +8,23 @@ import {
   UnconfirmedDeviceViewSchema,
 } from "./localsend.ts";
 
-/** Honest feature availability of the daemon at this build stage. */
+/** Honest feature availability of the daemon at this build stage.
+ *
+ * Phase 4 additions: remote input is opt-in and disabled by default.
+ * Display and power features are capability-detected and may be
+ * disabled when dependencies are unavailable.
+ */
 export const DaemonCapabilitiesSchema = z
   .object({
     phoneApi: z.boolean(),
     hyprland: z.boolean(),
     localsend: z.boolean(),
     quickshellIpc: z.boolean(),
-    input: z.boolean(),
+    input: z.boolean(), // Phase 4, opt-in and disabled by default
+    displayNightLight: z.boolean(), // capability-detected
+    externalMonitorBrightness: z.boolean(), // capability-detected
+    scenesEnabled: z.boolean(), // capability-detected
+    powerEnabled: z.boolean(), // per-device permission, default off
     clipboard: z.boolean(),
     screenshot: z.boolean(),
   })

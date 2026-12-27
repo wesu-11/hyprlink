@@ -29,6 +29,8 @@ Scope {
     property var paired: []
     property var settings: null
     property var hyprland: null
+    property var phase4State: null
+    property var presenter: null
     property var pairing: null
     property var tlsInfo: null
     property string lastError: ""
@@ -184,6 +186,13 @@ Scope {
             }
             next.revision = data.revision;
             hyprland = next;
+        } else if (name === "presenter.changed") {
+            presenter = data;
+            if (phase4State) {
+                const nextState = Object.assign({}, phase4State);
+                nextState.presenter = data;
+                phase4State = nextState;
+            }
         }
         daemonEvent(name, data);
     }
@@ -365,6 +374,25 @@ Scope {
 
     function listQuickShareArtifacts() {
         return request("localsend.listQuickShareArtifacts", {});
+    }
+
+    // Phase 4: desktop controls, remote input, presenter mode.
+    function phase4Invoke(action, params) {
+        return request("phase4.invoke", { action: action, params: params || {} });
+    }
+
+    function refreshPhase4State() {
+        return request("phase4.getState", {}).then(function(result) {
+            phase4State = result;
+            if (result && result.presenter) presenter = result.presenter;
+            return result;
+        });
+    }
+
+    function emergencyDisableInput() {
+        return phase4Invoke("input.emergencyDisable", {}).then(function(result) {
+            return refreshPhase4State().then(function() { return result; });
+        });
     }
 
     Socket {

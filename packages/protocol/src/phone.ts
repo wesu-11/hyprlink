@@ -4,6 +4,7 @@ import {
   DesktopDeltaSchema,
   DesktopStateSnapshotSchema,
 } from "./hyprland.ts";
+import { Phase4ActionNameSchema, PresenterTimerSchema } from "./phase4.ts";
 
 /**
  * HyprLink phone API (HTTPS REST + authenticated WebSocket).
@@ -28,7 +29,12 @@ export const SESSION_COOKIE_NAME = "__Host-hyprlink_session";
  * Per-device grants. New phones get `state.read` only; every capability that
  * changes the desktop is a separate explicit grant.
  */
-export const DevicePermissionSchema = z.enum(["state.read", "desktop.actions"]);
+export const DevicePermissionSchema = z.enum([
+  "state.read",
+  "desktop.actions",
+  "power",
+  "input",
+]);
 export type DevicePermission = z.infer<typeof DevicePermissionSchema>;
 
 export const DeviceIdSchema = z.string().regex(/^dev_[0-9a-f]{16}$/);
@@ -164,7 +170,9 @@ export const PhoneCapabilitiesSchema = z
     apiVersion: z.literal(PHONE_API_VERSION),
     desktopState: z.boolean(),
     websocket: z.boolean(),
-    desktopActions: z.array(DesktopActionNameSchema).max(32),
+    desktopActions: z
+      .array(z.union([DesktopActionNameSchema, Phase4ActionNameSchema]))
+      .max(64),
     permissions: z.array(DevicePermissionSchema).max(16),
   })
   .strict();
@@ -208,6 +216,9 @@ export type PhoneWsClientMessage = z.infer<typeof PhoneWsClientMessageSchema>;
 export const PhoneWsServerMessageSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("state.snapshot"), snapshot: DesktopStateSnapshotSchema }).strict(),
   z.object({ type: z.literal("state.delta"), delta: DesktopDeltaSchema }).strict(),
+  z
+    .object({ type: z.literal("presenter.changed"), presenter: PresenterTimerSchema })
+    .strict(),
   z.object({ type: z.literal("session.revoked"), reason: z.string().max(512) }).strict(),
   z
     .object({

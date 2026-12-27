@@ -14,8 +14,14 @@ import { repoRoot } from "../fixtures/run.ts";
 /**
  * Cross-language check: the real Bun daemon speaks the versioned IPC to the
  * real Rust engine, projects its snapshot, and recovers after an engine
- * restart. Skipped when no Rust toolchain is available (the CI Bun job has
- * none); the consolidated local validation runs it with cargo present.
+ * restart. Runs whenever a Rust toolchain is available: the CI Bun job
+ * provisions Cargo explicitly (see .github/workflows/ci.yml), so this test
+ * is part of the CI gate instead of depending on whatever the runner image
+ * happens to ship. Locally it is skipped only when `cargo` is absent.
+ *
+ * Engine and daemon stderr are captured (bounded tails) and included in
+ * failure messages, so a startup/handoff failure shows its actual cause
+ * instead of a bare timeout.
  *
  * It starts short-lived LocalSend listeners on an ephemeral TCP port in a
  * temporary directory. Nothing system-wide is installed or changed.
@@ -26,6 +32,34 @@ const testIf = hasCargo ? test : test.skip;
 
 const tempDirs: string[] = [];
 const processes: Bun.Subprocess[] = [];
+const stderrTails = new Map<Bun.Subprocess, string>();
+const STDERR_TAIL_LIMIT = 8000;
+
+/** Drains a child process's stderr into a bounded tail for diagnostics. */
+function captureStderr(proc: Bun.Subprocess, label: string): void {
+  stderrTails.set(proc, `${label} stderr:\n`);
+  const stream = proc.stderr as unknown as ReadableStream<Uint8Array> | null;
+  if (stream === null || typeof stream?.getReader !== "function") return;
+  void (async () => {
+    const reader = stream.getReader();
+    const decoder = new TextDecoder();
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const current = stderrTails.get(proc) ?? `${label} stderr:\n`;
+        stderrTails.set(proc, (current + decoder.decode(value, { stream: true })).slice(-STDERR_TAIL_LIMIT));
+      }
+    } catch {
+      // Stream torn down with the process.
+    }
+  })();
+}
+
+function stderrDiagnostics(): string {
+  const tails = [...stderrTails.values()].map((tail) => tail.trim()).filter((tail) => tail !== "");
+  return tails.length > 0 ? tails.join("\n") : "(no process stderr captured)";
+}
 
 afterEach(() => {
   for (const proc of processes.splice(0)) {
@@ -35,8 +69,24 @@ afterEach(() => {
       // already exited
     }
   }
+  stderrTails.clear();
   for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
+
+/** Builds the engine binary, surfacing the compiler output on failure. */
+function buildEngine(): void {
+  const build = Bun.spawnSync({
+    cmd: ["cargo", "build", "-p", "hyprlink-ls-engine"],
+    cwd: repoRoot,
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  if (build.exitCode !== 0) {
+    throw new Error(
+      `cargo build failed (${build.exitCode}):\n${new TextDecoder().decode(build.stderr)}`,
+    );
+  }
+}
 
 function tempDir(): string {
   const dir = mkdtempSync(join(tmpdir(), "hyprlink-engine-bridge-"));
@@ -44,13 +94,22 @@ function tempDir(): string {
   return dir;
 }
 
-async function waitForFile(path: string, timeoutMs = 10000): Promise<void> {
+async function waitForFile(
+  path: string,
+  timeoutMs = 10000,
+  proc?: Bun.Subprocess,
+): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (existsSync(path)) return;
+    if (proc !== undefined && proc.exitCode !== null) {
+      throw new Error(
+        `${path} did not appear: process exited with code ${proc.exitCode}\n${stderrDiagnostics()}`,
+      );
+    }
     await Bun.sleep(20);
   }
-  throw new Error(`${path} did not appear in time`);
+  throw new Error(`${path} did not appear in time\n${stderrDiagnostics()}`);
 }
 
 function freePort(): number {
@@ -132,7 +191,14 @@ class DaemonConnection {
           this.#waiters.findIndex((waiter) => waiter.timer === timer),
           1,
         );
-        reject(new Error("expected daemon frame did not arrive: " + label));
+        reject(
+          new Error(
+            "expected daemon frame did not arrive: " +
+              label +
+              "\n" +
+              stderrDiagnostics(),
+          ),
+        );
       }, timeoutMs);
       this.#waiters.push({ predicate, resolve, reject, timer });
     });
@@ -168,9 +234,10 @@ function spawnEngine(options: {
       HYPRLINK_LOG_LEVEL: "warn",
     },
     stdout: "ignore",
-    stderr: "ignore",
+    stderr: "pipe",
   });
   processes.push(proc);
+  captureStderr(proc, "engine");
   return proc;
 }
 
@@ -192,7 +259,7 @@ function spawnDaemon(options: {
       "--config",
       options.configPath,
       "--log-level",
-      "error",
+      "warn",
     ],
     env: {
       ...process.env,
@@ -206,6 +273,7 @@ function spawnDaemon(options: {
     stderr: "pipe",
   });
   processes.push(proc);
+  captureStderr(proc, "daemon");
   return proc;
 }
 
@@ -213,13 +281,7 @@ describe("daemon <-> Rust engine", () => {
   testIf(
     "connects, projects the snapshot and recovers after an engine restart",
     async () => {
-      const build = Bun.spawnSync({
-        cmd: ["cargo", "build", "-p", "hyprlink-ls-engine"],
-        cwd: repoRoot,
-        stdout: "ignore",
-        stderr: "pipe",
-      });
-      expect(build.exitCode).toBe(0);
+      buildEngine();
 
       const dir = tempDir();
       const runtime = join(dir, "run");
@@ -231,7 +293,7 @@ describe("daemon <-> Rust engine", () => {
 
       const port = freePort();
       let engine = spawnEngine({ runtime, dir, port });
-      await waitForFile(engineSocket, 15000);
+      await waitForFile(engineSocket, 15000, engine);
 
       const daemon = spawnDaemon({
         runtime,
@@ -240,7 +302,7 @@ describe("daemon <-> Rust engine", () => {
         daemonSocket,
         configPath,
       });
-      await waitForFile(daemonSocket, 15000);
+      await waitForFile(daemonSocket, 15000, daemon);
 
       const client = await DaemonConnection.connect(daemonSocket);
       try {
@@ -321,13 +383,7 @@ describe("daemon <-> Rust engine", () => {
   testIf(
     "saved pairings survive engine and daemon restarts, and Forget is durable",
     async () => {
-      const build = Bun.spawnSync({
-        cmd: ["cargo", "build", "-p", "hyprlink-ls-engine"],
-        cwd: repoRoot,
-        stdout: "ignore",
-        stderr: "pipe",
-      });
-      expect(build.exitCode).toBe(0);
+      buildEngine();
 
       const dir = tempDir();
       const runtime = join(dir, "run");
@@ -356,9 +412,9 @@ describe("daemon <-> Rust engine", () => {
       );
 
       let engine = spawnEngine({ runtime, dir, port: freePort() });
-      await waitForFile(engineSocket, 15000);
+      await waitForFile(engineSocket, 15000, engine);
       let daemon = spawnDaemon({ runtime, dir, engineSocket, daemonSocket, configPath });
-      await waitForFile(daemonSocket, 15000);
+      await waitForFile(daemonSocket, 15000, daemon);
       let client = await DaemonConnection.connect(daemonSocket);
 
       const register = async (connection: DaemonConnection): Promise<void> => {
@@ -410,7 +466,7 @@ describe("daemon <-> Rust engine", () => {
         daemon.kill("SIGTERM");
         await daemon.exited;
         daemon = spawnDaemon({ runtime, dir, engineSocket, daemonSocket, configPath });
-        await waitForFile(daemonSocket, 15000);
+        await waitForFile(daemonSocket, 15000, daemon);
         client = await DaemonConnection.connect(daemonSocket);
         await register(client);
         expect((await listPaired(client)).map((device) => device.fingerprint)).toEqual([phone]);

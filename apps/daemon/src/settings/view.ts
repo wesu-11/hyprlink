@@ -3,6 +3,7 @@ import {
   type SettingsUpdateParams,
   type SettingsView,
 } from "@hyprlink/protocol";
+import type { Phase4Config } from "../config/schema.ts";
 import { DaemonConfigSchema, type DaemonConfig } from "../config/schema.ts";
 
 /**
@@ -31,6 +32,10 @@ export function settingsView(
       autoAcceptPaired: config.localsend.auto_accept_paired,
       offerTimeoutSecs: config.localsend.offer_timeout_seconds,
     },
+    phase4: {
+      inputEnabled: config.phase4.inputEnabled,
+      powerEnabled: config.phase4.powerEnabled,
+    },
   };
 }
 
@@ -46,6 +51,7 @@ export function applySettingsUpdate(
 ): DaemonConfig {
   const share = patch.share;
   const localsend = patch.localsend;
+  const phase4 = patch.phase4;
   return DaemonConfigSchema.parse({
     ...config,
     share: {
@@ -68,6 +74,11 @@ export function applySettingsUpdate(
         localsend?.autoAcceptPaired ?? config.localsend.auto_accept_paired,
       offer_timeout_seconds:
         localsend?.offerTimeoutSecs ?? config.localsend.offer_timeout_seconds,
+    },
+    phase4: {
+      ...config.phase4,
+      inputEnabled: phase4?.inputEnabled ?? config.phase4.inputEnabled,
+      powerEnabled: phase4?.powerEnabled ?? config.phase4.powerEnabled,
     },
   });
 }

@@ -71,15 +71,19 @@ export function applyDelta(store: DesktopStore, delta: DesktopDelta): DeltaResul
   return { store: { snapshot: next }, resync: false };
 }
 
-/** Windows grouped by workspace, focus order first. */
+/**
+ * Windows grouped by workspace address, focus order first. Address (not the
+ * numeric id) is the key because special workspaces have no numeric id on
+ * Hyprland 0.57 — their clients must still group under their workspace.
+ */
 export function windowsByWorkspace(
   snapshot: DesktopStateSnapshot,
-): Map<number, DesktopStateSnapshot["windows"]> {
-  const groups = new Map<number, DesktopStateSnapshot["windows"]>();
+): Map<string, DesktopStateSnapshot["windows"]> {
+  const groups = new Map<string, DesktopStateSnapshot["windows"]>();
   for (const window of snapshot.windows) {
-    const list = groups.get(window.workspaceId) ?? [];
+    const list = groups.get(window.workspaceAddress) ?? [];
     list.push(window);
-    groups.set(window.workspaceId, list);
+    groups.set(window.workspaceAddress, list);
   }
   for (const list of groups.values()) list.sort((a, b) => a.focusHistoryId - b.focusHistoryId);
   return groups;

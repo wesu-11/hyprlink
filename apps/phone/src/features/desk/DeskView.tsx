@@ -41,21 +41,30 @@ export function DeskView({
   const [confirmClose, setConfirmClose] = useState<string | null>(null);
   // `null` means "use the default": the active workspace's group when present,
   // otherwise the first group with windows. Explicit user toggles win.
-  const [expandedOverrides, setExpandedOverrides] = useState<Record<number, boolean>>({});
+  const [expandedOverrides, setExpandedOverrides] = useState<Record<string, boolean>>({});
 
-  const grouped = useMemo<Map<number, DesktopStateSnapshot["windows"]>>(
+  // Groups are keyed by workspace address: special workspaces have no
+  // numeric id on Hyprland 0.57, but their clients must still appear.
+  const grouped = useMemo<Map<string, DesktopStateSnapshot["windows"]>>(
     () => (desktop === null ? new Map() : windowsByWorkspace(desktop)),
     [desktop],
   );
   const groups = useMemo(
-    () => [...grouped.entries()].sort(([left], [right]) => left - right),
-    [grouped],
+    () =>
+      [...grouped.entries()].sort(([left], [right]) => {
+        const leftWs = desktop?.workspaces.find((w) => w.address === left);
+        const rightWs = desktop?.workspaces.find((w) => w.address === right);
+        const leftId = leftWs?.id ?? Number.MAX_SAFE_INTEGER;
+        const rightId = rightWs?.id ?? Number.MAX_SAFE_INTEGER;
+        return leftId - rightId || left.localeCompare(right);
+      }),
+    [desktop, grouped],
   );
   const workspaceNames = useMemo(() => {
-    const names = new Map<number, string>();
-    for (const workspace of desktop?.workspaces ?? []) names.set(workspace.id, workspace.name);
-    for (const [id, windows] of groups) {
-      if (!names.has(id) && windows[0] !== undefined) names.set(id, windows[0].workspaceName);
+    const names = new Map<string, string>();
+    for (const workspace of desktop?.workspaces ?? []) names.set(workspace.address, workspace.name);
+    for (const [address, windows] of groups) {
+      if (!names.has(address) && windows[0] !== undefined) names.set(address, windows[0].workspaceName);
     }
     return names;
   }, [desktop, groups]);
@@ -65,10 +74,14 @@ export function DeskView({
   const activeWorkspaceId = desktop?.activeWorkspaceId ?? null;
   const activeWorkspaceName = desktop?.activeWorkspaceName ?? null;
 
-  const defaultExpandedId =
-    activeWorkspaceId !== null && groups.some(([id]) => id === activeWorkspaceId)
-      ? activeWorkspaceId
+  const defaultExpandedAddress = (() => {
+    const active = desktop?.workspaces.find(
+      (w) => activeWorkspaceId !== null && w.id === activeWorkspaceId,
+    );
+    return active !== undefined && groups.some(([address]) => address === active.address)
+      ? active.address
       : (groups[0]?.[0] ?? null);
+  })();
 
   const connectionLabel =
     connection === "online" ? (
@@ -195,8 +208,10 @@ export function DeskView({
             ) : (
               <div className="workspace-grid">
                 {desktop.workspaces.map((workspace) => {
-                  const active = workspace.id === activeWorkspaceId;
-                  const selectable = canAct && !workspace.isSpecial && workspace.id >= 1;
+                  const active = workspace.id !== null && workspace.id === activeWorkspaceId;
+                  const workspaceId = workspace.id;
+                  const selectable =
+                    canAct && !workspace.isSpecial && workspaceId !== null && workspaceId >= 1;
                   return (
                     <button
                       key={workspace.name}
@@ -213,12 +228,13 @@ export function DeskView({
                               ? `Switch to workspace ${workspace.name}`
                               : "Desktop control permission required"
                       }
-                      onClick={() =>
+                      onClick={() => {
+                        if (workspaceId === null) return;
                         onAction({
                           action: "workspace.focus",
-                          args: { workspaceId: workspace.id },
-                        })
-                      }
+                          args: { workspaceId },
+                        });
+                      }}
                     >
                       <span className="workspace-number">{workspace.name}</span>
                       <span className="workspace-count">{workspace.windows} win</span>
@@ -240,14 +256,14 @@ export function DeskView({
               <p className="hint">No open windows.</p>
             ) : (
               <div className="window-groups">
-                {groups.map(([workspaceId, windows]) => {
+                {groups.map(([workspaceAddress, windows]) => {
                   const expanded =
-                    expandedOverrides[workspaceId] ?? workspaceId === defaultExpandedId;
-                  const workspaceName = workspaceNames.get(workspaceId) ?? String(workspaceId);
-                  const bodyId = `workspace-windows-${workspaceId}`;
+                    expandedOverrides[workspaceAddress] ?? workspaceAddress === defaultExpandedAddress;
+                  const workspaceName = workspaceNames.get(workspaceAddress) ?? workspaceAddress;
+                  const bodyId = `workspace-windows-${workspaceAddress}`;
                   return (
                     <div
-                      key={workspaceId}
+                      key={workspaceAddress}
                       className={expanded ? "window-group expanded" : "window-group"}
                     >
                       <button
@@ -258,7 +274,7 @@ export function DeskView({
                         onClick={() =>
                           setExpandedOverrides((current) => ({
                             ...current,
-                            [workspaceId]: !expanded,
+                            [workspaceAddress]: !expanded,
                           }))
                         }
                       >

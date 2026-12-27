@@ -171,6 +171,70 @@ describe("LocalSendService", () => {
     expect(link.requests.indexOf(snapshot!)).toBeGreaterThan(link.requests.indexOf(refresh!));
   });
 
+  test("a failed resync request is retried while the engine stays connected", async () => {
+    const { link, service, state, published } = makeService();
+    let snapshotCalls = 0;
+    const defaults = link.responder;
+    link.responder = (method, params) => {
+      if (method === EngineMethods.Snapshot) {
+        snapshotCalls += 1;
+        // First attempt times out (as under CI load); the link never drops,
+        // so only a resync retry can produce the connected snapshot.
+        if (snapshotCalls === 1) return new Error("engine request timed out: localsend.snapshot");
+        return engineSnapshot();
+      }
+      return defaults(method, params);
+    };
+    service.start();
+    link.setHealth(engineHealth({ state: "connected" }));
+
+    await waitFor(() => state.snapshot().devices.length === 1);
+    expect(snapshotCalls).toBeGreaterThanOrEqual(2);
+    expect(published.some((entry) => entry.event === DaemonEvents.StateSnapshot)).toBe(true);
+    service.stop();
+  });
+
+  test("an invalid engine snapshot is retried, not accepted", async () => {
+    const { link, service, state } = makeService();
+    let snapshotCalls = 0;
+    const defaults = link.responder;
+    link.responder = (method, params) => {
+      if (method === EngineMethods.Snapshot) {
+        snapshotCalls += 1;
+        if (snapshotCalls === 1) return { devices: "not-an-array" };
+        return engineSnapshot();
+      }
+      return defaults(method, params);
+    };
+    service.start();
+    link.setHealth(engineHealth({ state: "connected" }));
+
+    await waitFor(() => state.snapshot().devices.length === 1);
+    expect(snapshotCalls).toBeGreaterThanOrEqual(2);
+    service.stop();
+  });
+
+  test("resync retries stop once the engine disconnects", async () => {
+    const { link, service } = makeService();
+    link.responder = (method) =>
+      method === EngineMethods.Snapshot
+        ? new Error("engine request timed out: localsend.snapshot")
+        : {};
+    service.start();
+    link.setHealth(engineHealth({ state: "connected" }));
+    const snapshotRequests = () =>
+      link.requests.filter((entry) => entry.method === EngineMethods.Snapshot).length;
+    await waitFor(() => snapshotRequests() >= 2, 3000);
+
+    link.setHealth(
+      engineHealth({ state: "disconnected", engineVersion: null, protocolVersion: null }),
+    );
+    const atDisconnect = snapshotRequests();
+    await Bun.sleep(700);
+    expect(snapshotRequests()).toBe(atDisconnect);
+    service.stop();
+  });
+
   test("clearing the receive override asks the engine to reset it", async () => {
     const { link, service } = makeService();
     service.start();

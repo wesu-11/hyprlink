@@ -48,14 +48,6 @@ export const LocalSendSettingsViewSchema = z
   .strict();
 export type LocalSendSettingsView = z.infer<typeof LocalSendSettingsViewSchema>;
 
-export const SettingsViewSchema = z
-  .object({
-    share: ShareSettingsViewSchema,
-    localsend: LocalSendSettingsViewSchema,
-  })
-  .strict();
-export type SettingsView = z.infer<typeof SettingsViewSchema>;
-
 export const ShareSettingsUpdateSchema = z
   .object({
     screenshotDirectory: DirectoryValueSchema.optional(),
@@ -72,13 +64,39 @@ export const LocalSendSettingsUpdateSchema = z
   })
   .strict();
 
+export const Phase4SettingsViewSchema = z
+  .object({
+    inputEnabled: z.boolean(),
+    powerEnabled: z.boolean(),
+  })
+  .strict();
+export type Phase4SettingsView = z.infer<typeof Phase4SettingsViewSchema>;
+
+export const Phase4SettingsUpdateSchema = z
+  .object({
+    inputEnabled: z.boolean().optional(),
+    powerEnabled: z.boolean().optional(),
+  })
+  .strict();
+export type Phase4SettingsUpdate = z.infer<typeof Phase4SettingsUpdateSchema>;
+
+export const SettingsViewSchema = z
+  .object({
+    share: ShareSettingsViewSchema,
+    localsend: LocalSendSettingsViewSchema,
+    phase4: Phase4SettingsViewSchema,
+  })
+  .strict();
+export type SettingsView = z.infer<typeof SettingsViewSchema>;
+
 export const SettingsUpdateParamsSchema = z
   .object({
     share: ShareSettingsUpdateSchema.optional(),
     localsend: LocalSendSettingsUpdateSchema.optional(),
+    phase4: Phase4SettingsUpdateSchema.optional(),
   })
   .strict()
-  .refine((value) => value.share !== undefined || value.localsend !== undefined, {
+  .refine((value) => value.share !== undefined || value.localsend !== undefined || value.phase4 !== undefined, {
     message: "nothing to update",
   });
 export type SettingsUpdateParams = z.infer<typeof SettingsUpdateParamsSchema>;

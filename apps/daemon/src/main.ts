@@ -5,9 +5,12 @@ import { statSync } from "node:fs";
 import { parseArgs } from "node:util";
 import {
   PROTOCOL_VERSION,
+  type DesktopActionResult,
   type LocalSendSetDefaultPeerResult,
+  type Phase4InvokeResult,
   type SettingsView,
 } from "@hyprlink/protocol";
+import { INPUT_ACTIONS, POWER_ACTIONS, type Phase4ActionName } from "@hyprlink/protocol";
 import { detectCapabilities } from "./capabilities.ts";
 import {
   ConfigError,
@@ -40,6 +43,13 @@ import {
   resolvePaths,
 } from "./util/paths.ts";
 import { DAEMON_VERSION } from "./version.ts";
+import { AudioAdapter } from "./features/audio.ts";
+import { DisplayAdapter } from "./features/display.ts";
+import { PowerAdapter, type PowerAction } from "./features/power.ts";
+import { InputAdapter } from "./features/input.ts";
+import { PresenterAdapter } from "./features/presenter.ts";
+import { Phase4ArgSchemas, Phase4ActionNames } from "@hyprlink/protocol";
+import { TokenBucketRateLimiter } from "./util/rate-limit.ts";
 
 const HELP = `hyprlinkd ${DAEMON_VERSION} - HyprLink desktop daemon
 
@@ -150,6 +160,38 @@ export async function runDaemon(args: string[]): Promise<number> {
     logger.warn("Hyprland session not detected; desktop features will be unavailable");
   }
 
+  // Phase 4 feature adapters (desktop controls, remote input, presenter mode).
+  const audio = new AudioAdapter();
+  const display = new DisplayAdapter();
+  const power = new PowerAdapter();
+  const input = new InputAdapter();
+  const presenter = new PresenterAdapter();
+
+  // Reflect actual tool availability in capabilities so clients see honest state.
+  // ydotool only counts when its daemon socket exists; ddcutil only counts
+  // when a DDC/CI monitor is actually detected (probed below, cached).
+  capabilities.input = input.pointerAvailable() || input.keyboardAvailable();
+  capabilities.displayNightLight = display.nightLightAvailable();
+  capabilities.externalMonitorBrightness = false; // refined by the probe below
+  capabilities.scenesEnabled = false; // no scene backend implemented
+  capabilities.powerEnabled = power.available();
+  void display
+    .getState()
+    .then((state) => {
+      capabilities.externalMonitorBrightness = state.externalMonitors.some(
+        (m) => m.supportsDdc,
+      );
+    })
+    .catch(() => {
+      capabilities.externalMonitorBrightness = false;
+    });
+
+  // Remote-input rate limit (pointer/keyboard bursts from one device).
+  const inputRateLimiter = new TokenBucketRateLimiter({
+    capacity: 120,
+    refillPerSecond: 60,
+  });
+
   const databasePath = join(paths.dataDir, "hyprlink.sqlite");
   const artifacts = ArtifactRegistry.open(databasePath, { ownedRoot: paths.shareDir });
   artifacts.prune();
@@ -236,7 +278,21 @@ export async function runDaemon(args: string[]): Promise<number> {
     paths,
     logger: logger.child("phone"),
     snapshot: () => hyprland.snapshot,
-    executeAction: (request, actor) => hyprland.executeAction(request, actor),
+    executeAction: async (request, actor) => {
+      const action = (request as any).action as string | undefined;
+      if (action && (Phase4ActionNames as readonly string[]).includes(action)) {
+        const result = await executePhase4Action(action, (request as any).args, actor);
+        const data = result.data as { confirmRequired?: boolean; warning?: string } | undefined;
+        return {
+          action: action as Phase4ActionName,
+          dispatched: result.ok,
+          ...(data?.confirmRequired !== undefined ? { confirmRequired: data.confirmRequired } : {}),
+          ...(data?.warning !== undefined ? { warning: data.warning } : {}),
+          data: result.data,
+        } as DesktopActionResult;
+      }
+      return hyprland.executeAction(request, actor);
+    },
     staticDir:
       config.phone.static_dir !== ""
         ? config.phone.static_dir
@@ -244,6 +300,13 @@ export async function runDaemon(args: string[]): Promise<number> {
     onEvent: (event, data) => server?.broadcast(event, data),
   });
   const phoneService = phone;
+
+  // Presenter timer is daemon-owned: fan every change out to Quickshell
+  // (local IPC) and paired phones (WebSocket) so both stay consistent.
+  presenter.subscribe((timer) => {
+    server?.broadcast("presenter.changed", { ...timer });
+    phoneService.broadcastPresenter(timer);
+  });
 
   capabilities.hyprland = hyprland.available;
   capabilities.phoneApi = phoneService.enabled;
@@ -270,6 +333,15 @@ export async function runDaemon(args: string[]): Promise<number> {
     const next = applySettingsUpdate(config, patch);
     saveConfig(configPath, next);
     config = next;
+    if (patch.phase4 !== undefined) {
+      if (patch.phase4.inputEnabled !== undefined) {
+        // inputEnabled is a config-level opt-in; actual availability depends on backends
+        logger.info("phase4 inputEnabled updated", { inputEnabled: patch.phase4.inputEnabled });
+      }
+      if (patch.phase4.powerEnabled !== undefined) {
+        capabilities.powerEnabled = patch.phase4.powerEnabled && power.available();
+      }
+    }
     if (next.share.downloads_directory !== previous.share.downloads_directory) {
       // Existing download artifact ids must not survive a root change.
       artifacts.expireSource("download");
@@ -346,7 +418,240 @@ export async function runDaemon(args: string[]): Promise<number> {
     return { opened: true, path };
   };
 
-  const socketPath = options.socket ?? paths.daemonSocket;
+  /**
+ * Execute a Phase 4 desktop control action.
+ *
+ * Validates permissions server-side for every operation, validates arguments
+ * against fixed schemas, and maps to fixed executable + argv tables.
+ * Phone input can never influence the command line.
+ */
+async function executePhase4Action(
+  action: string,
+  actionParams: Record<string, unknown>,
+  actor: { kind: string; deviceId?: string; permissions?: readonly string[] },
+): Promise<{ action: string; ok: boolean; data: unknown }> {
+  const permissions = actor?.permissions ?? [];
+  const isDesktop = actor?.kind === "desktop";
+  const hasInputPerm = permissions.includes("input");
+  const hasPowerPerm = permissions.includes("power");
+  const hasDesktopPerm = permissions.includes("desktop.actions");
+
+  const localOnlyActions = ["input.setEnabled", "input.emergencyDisable"];
+  const presenterActions = ["presenter.start", "presenter.pause", "presenter.reset"];
+  const audioDisplayActions = [
+    "audio.getVolume", "audio.setVolume", "audio.listSinks", "audio.setDefaultSink",
+    "audio.getMicrophone", "audio.setMicrophoneMuted",
+    "display.getBrightness", "display.setBrightness", "display.setMonitorBrightness",
+    "display.setNightLight", "display.getNightLight", "display.listScenes", "display.listPreferences",
+  ];
+
+  // Local desktop clients (Quickshell IPC, same-user socket) may do anything;
+  // phones are re-checked against their current grants on EVERY operation,
+  // so revocation takes effect on the very next request.
+  if (!isDesktop) {
+    if (localOnlyActions.includes(action)) {
+      throw new RequestError(
+        "PERMISSION_DENIED",
+        "input enablement and emergency disable are desktop-only controls",
+      );
+    }
+    if ((INPUT_ACTIONS as readonly string[]).includes(action)) {
+      if (!hasInputPerm) {
+        throw new RequestError("PERMISSION_DENIED", "remote input is disabled for this device");
+      }
+      if (!config.phase4.inputEnabled) {
+        throw new RequestError("ACTIONS_DISABLED", "remote input is not enabled on the desktop");
+      }
+    }
+    if ((POWER_ACTIONS as readonly string[]).includes(action) && !hasPowerPerm) {
+      throw new RequestError("PERMISSION_DENIED", "power actions are disabled for this device");
+    }
+    if (
+      (audioDisplayActions.includes(action) || presenterActions.includes(action)) &&
+      !hasDesktopPerm
+    ) {
+      throw new RequestError("PERMISSION_DENIED", "this device may not control the desktop");
+    }
+  }
+
+  // Bounded injection rate for pointer/keyboard actions.
+  if ((INPUT_ACTIONS as readonly string[]).includes(action)) {
+    const key = actor?.deviceId ?? actor?.kind ?? "unknown";
+    if (!inputRateLimiter.tryConsume(key)) {
+      throw new RequestError("RATE_LIMITED", "remote input rate limit exceeded");
+    }
+  }
+
+  // Validate arguments against fixed schema
+  const argSchema = (Phase4ArgSchemas as Record<string, import("zod").ZodType>)[action];
+  if (!argSchema) {
+    throw new RequestError("BAD_REQUEST", `unknown phase4 action: ${action}`);
+  }
+  const parsed = argSchema.safeParse(actionParams);
+  if (!parsed.success) {
+    throw new RequestError(
+      "BAD_REQUEST",
+      parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; "),
+    );
+  }
+  const validated = parsed.data as Record<string, unknown>;
+
+  try {
+    // ----- Audio (wpctl) -----
+    if (action === "audio.getVolume") {
+      const state = await audio.getState();
+      const sinkIndex = (validated.sinkIndex as number) ?? state.defaultSinkIndex;
+      if (sinkIndex === null) {
+        return { action, ok: true, data: { volume: null, sinks: state.sinks } };
+      }
+      const volume = await audio.getVolume(sinkIndex);
+      return { action, ok: true, data: { volume, sinkIndex, sinks: state.sinks } };
+    }
+    if (action === "audio.setVolume") {
+      const sinkIndex = (validated.sinkIndex as number) ?? (await audio.getState()).defaultSinkIndex;
+      if (sinkIndex === null) throw new Error("no default audio sink");
+      await audio.setVolume(sinkIndex, validated.value as number);
+      return { action, ok: true, data: { sinkIndex, volume: validated.value } };
+    }
+    if (action === "audio.listSinks") {
+      const state = await audio.getState();
+      return { action, ok: true, data: { sinks: state.sinks } };
+    }
+    if (action === "audio.setDefaultSink") {
+      await audio.setDefaultSink(validated.sinkIndex as number);
+      return { action, ok: true, data: { sinkIndex: validated.sinkIndex } };
+    }
+    if (action === "audio.getMicrophone") {
+      const state = await audio.getState();
+      const micIndex = (validated.sourceIndex as number) ?? state.defaultMicIndex;
+      if (micIndex === null) {
+        return { action, ok: true, data: { muted: null, sources: state.sources } };
+      }
+      const mic = await audio.getMicrophone(micIndex);
+      return { action, ok: true, data: { muted: mic.muted, sourceIndex: micIndex } };
+    }
+    if (action === "audio.setMicrophoneMuted") {
+      const micIndex = (validated.sourceIndex as number) ?? (await audio.getState()).defaultMicIndex;
+      if (micIndex === null) throw new Error("no default microphone");
+      await audio.setMicrophoneMuted(micIndex, validated.muted as boolean);
+      return { action, ok: true, data: { sourceIndex: micIndex, muted: validated.muted } };
+    }
+
+    // ----- Display (brightnessctl, ddcutil, hyprsunset) -----
+    if (action === "display.getBrightness") {
+      const state = await display.getState();
+      return { action, ok: true, data: state };
+    }
+    if (action === "display.setBrightness") {
+      await display.setBrightness(validated.level as number);
+      return { action, ok: true, data: { level: validated.level } };
+    }
+    if (action === "display.setMonitorBrightness") {
+      await display.setMonitorBrightness(validated.monitorId as string, validated.level as number);
+      return { action, ok: true, data: { monitorId: validated.monitorId, level: validated.level } };
+    }
+    if (action === "display.setNightLight") {
+      await display.setNightLight(validated.enabled as boolean);
+      return { action, ok: true, data: { enabled: validated.enabled } };
+    }
+    if (action === "display.getNightLight") {
+      const state = await display.getState();
+      return { action, ok: true, data: state.nightLight };
+    }
+    if (action === "display.listScenes") {
+      return { action, ok: true, data: { scenes: [] } };
+    }
+    if (action === "display.listPreferences") {
+      return { action, ok: true, data: { preferences: {} } };
+    }
+
+    // ----- Power (loginctl, systemctl) -----
+    if (action === "power.action") {
+      const powerAction = validated.action as PowerAction;
+      const confirm = validated.confirm as boolean | undefined;
+      const result = await power.execute(powerAction, confirm);
+      return { action, ok: result.executed, data: result };
+    }
+
+    // ----- Remote input (ydotool, wtype) -----
+    if ((INPUT_ACTIONS as readonly string[]).includes(action) && input.isEmergencyDisabled()) {
+      throw new RequestError("ACTIONS_DISABLED", "remote input is emergency-disabled");
+    }
+    if (action === "input.pointerMove") {
+      await input.pointerMove(validated.dx as number, validated.dy as number);
+      return { action, ok: true, data: { dx: validated.dx, dy: validated.dy } };
+    }
+    if (action === "input.pointerClick") {
+      await input.pointerClick(validated.button as "left" | "right");
+      return { action, ok: true, data: { button: validated.button } };
+    }
+    if (action === "input.pointerDown") {
+      await input.pointerDown(validated.button as "left" | "right");
+      return { action, ok: true, data: { button: validated.button } };
+    }
+    if (action === "input.pointerUp") {
+      await input.pointerUp(validated.button as "left" | "right");
+      return { action, ok: true, data: { button: validated.button } };
+    }
+    if (action === "input.scroll") {
+      await input.scroll(validated.direction as "up" | "down" | "left" | "right", validated.amount as number);
+      return { action, ok: true, data: { direction: validated.direction, amount: validated.amount } };
+    }
+    if (action === "input.dragStart") {
+      await input.dragStart(validated.button as "left" | "right");
+      return { action, ok: true, data: { button: validated.button } };
+    }
+    if (action === "input.dragMove") {
+      await input.dragMove(validated.dx as number, validated.dy as number);
+      return { action, ok: true, data: { dx: validated.dx, dy: validated.dy } };
+    }
+    if (action === "input.dragEnd") {
+      await input.dragEnd(validated.button as "left" | "right");
+      return { action, ok: true, data: { button: validated.button } };
+    }
+    if (action === "input.keyboardType") {
+      await input.keyboardType(validated.text as string);
+      return { action, ok: true, data: { text: validated.text } };
+    }
+    if (action === "input.keyboardKey") {
+      await input.keyboardKey(validated.key as string);
+      return { action, ok: true, data: { key: validated.key } };
+    }
+    if (action === "input.keyboardCombo") {
+      await input.keyboardCombo(validated.combo as string);
+      return { action, ok: true, data: { combo: validated.combo } };
+    }
+
+    // ----- Presenter mode -----
+    if (action === "presenter.start") {
+      return { action, ok: true, data: presenter.start() };
+    }
+    if (action === "presenter.pause") {
+      return { action, ok: true, data: presenter.pause() };
+    }
+    if (action === "presenter.reset") {
+      return { action, ok: true, data: presenter.reset() };
+    }
+
+    // ----- Input enablement / emergency disable -----
+    if (action === "input.setEnabled") {
+      if (validated.enabled === true) input.reenable();
+      else input.emergencyDisable();
+      return { action, ok: true, data: { enabled: validated.enabled as boolean } };
+    }
+    if (action === "input.emergencyDisable") {
+      input.emergencyDisable();
+      return { action, ok: true, data: { emergencyDisabled: true } };
+    }
+
+    throw new RequestError("BAD_REQUEST", `unknown phase4 action: ${action}`);
+  } catch (error) {
+    if (error instanceof RequestError) throw error;
+    throw new RequestError("ACTIONS_DISABLED", error instanceof Error ? error.message : String(error));
+  }
+}
+
+const socketPath = options.socket ?? paths.daemonSocket;
   const startedAt = Date.now();
   server = new DaemonIpcServer({
     socketPath,
@@ -402,6 +707,42 @@ export async function runDaemon(args: string[]): Promise<number> {
       hyprland: {
         getSnapshot: () => hyprland.snapshot,
         action: (params) => hyprland.executeAction(params, { kind: "desktop" }),
+      },
+      phase4: {
+        invoke: async (params: { action: string; params: Record<string, unknown> }) => {
+          const result = await executePhase4Action(params.action, params.params, {
+            kind: "desktop",
+            permissions: [],
+          });
+          return result as Phase4InvokeResult;
+        },
+        getState: async () => {
+          const [audioState, displayState] = await Promise.all([
+            audio.available()
+              ? audio.getState().catch(() => null)
+              : Promise.resolve(null),
+            display.available()
+              ? display.getState().catch(() => null)
+              : Promise.resolve(null),
+          ]);
+          const backends = input.detectBackends();
+          return {
+            input: {
+              available: backends.pointer.available || backends.keyboard.available,
+              pointerBackend: backends.pointer,
+              keyboardBackend: backends.keyboard,
+              emergencyDisabled: input.isEmergencyDisabled(),
+              enabled: config.phase4.inputEnabled,
+            },
+            audio: audioState,
+            display: displayState,
+            power: {
+              available: power.available(),
+              enabled: config.phase4.powerEnabled,
+            },
+            presenter: presenter.getState(),
+          };
+        },
       },
       phone: {
         getStatus: () => phoneService.overview(),

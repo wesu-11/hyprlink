@@ -1797,10 +1797,11 @@ mod tests {
         use localsend::http::server::v2::PrepareUploadDecisionV2;
 
         let dir = tempfile::tempdir().unwrap();
+        let runtime_dir = tempfile::tempdir().unwrap();
         let mut settings = settings(dir.path());
         settings.auto_accept_paired = true;
         let config = EngineConfig::from_values_with(
-            Path::new("/run/user/1000"),
+            runtime_dir.path(),
             None,
             Some("warn".to_string()),
             settings,

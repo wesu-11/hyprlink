@@ -1,4 +1,9 @@
 import { z } from "zod";
+import {
+  Phase4ActionNameSchema,
+  Phase4ActionNames,
+  Phase4ArgSchemas,
+} from "./phase4.ts";
 
 /**
  * Normalized Hyprland desktop models.
@@ -15,10 +20,21 @@ export type WindowAddress = z.infer<typeof WindowAddressSchema>;
 /** Workspace names are free-form but bounded (`1`, `special:magic`, `name`). */
 export const WorkspaceNameSchema = z.string().min(1).max(256);
 
+/** Hyprland 0.57 `type` discriminator on workspace/client objects. */
+export const WorkspaceTypeSchema = z.enum(["normal", "special"]);
+export type WorkspaceType = z.infer<typeof WorkspaceTypeSchema>;
+
 export const HyprlandWorkspaceSchema = z
   .object({
-    /** Numeric id; special workspaces use negative ids. */
-    id: z.number().int(),
+    /**
+     * Numeric id. Required for normal workspaces; special workspaces on
+     * Hyprland 0.57 omit it entirely (`null` here), older versions used
+     * negative ids, which are preserved when present.
+     */
+    id: z.number().int().nullable(),
+    /** Hyprland `address`: numeric-as-string for numbered workspaces, the workspace name otherwise (`special:communication`). */
+    address: z.string().min(1).max(256),
+    type: WorkspaceTypeSchema,
     name: WorkspaceNameSchema,
     monitor: z.string().max(256),
     windows: z.number().int().nonnegative(),
@@ -28,13 +44,33 @@ export const HyprlandWorkspaceSchema = z
     isSpecial: z.boolean(),
     isPersistent: z.boolean(),
   })
-  .strict();
+  .strict()
+  .superRefine((workspace, ctx) => {
+    if (workspace.type === "normal" && workspace.id === null) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["id"],
+        message: "normal workspaces require a numeric id",
+      });
+    }
+    if (workspace.isSpecial !== (workspace.type === "special")) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["isSpecial"],
+        message: "isSpecial must match type",
+      });
+    }
+  });
 export type HyprlandWorkspace = z.infer<typeof HyprlandWorkspaceSchema>;
 
 export const HyprlandWindowSchema = z
   .object({
     address: WindowAddressSchema,
-    workspaceId: z.number().int(),
+    /** Numeric workspace id; `null` for special workspaces (Hyprland 0.57 omits it). */
+    workspaceId: z.number().int().nullable(),
+    /** Hyprland workspace `address` (`"1"`, `"special:communication"`, …). */
+    workspaceAddress: z.string().min(1).max(256),
+    workspaceType: WorkspaceTypeSchema,
     workspaceName: WorkspaceNameSchema,
     monitor: z.string().max(256),
     class: z.string().max(512),
@@ -53,7 +89,16 @@ export const HyprlandWindowSchema = z
     hidden: z.boolean(),
     focusHistoryId: z.number().int().nonnegative(),
   })
-  .strict();
+  .strict()
+  .superRefine((window, ctx) => {
+    if (window.workspaceType === "normal" && window.workspaceId === null) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["workspaceId"],
+        message: "clients on normal workspaces require a numeric workspace id",
+      });
+    }
+  });
 export type HyprlandWindow = z.infer<typeof HyprlandWindowSchema>;
 
 export const HyprlandMonitorSchema = z
@@ -68,8 +113,12 @@ export const HyprlandMonitorSchema = z
     y: z.number().int(),
     scale: z.number().positive(),
     focused: z.boolean(),
-    activeWorkspaceId: z.number().int(),
+    /** `null` when the monitor's active workspace reference has no numeric id (special). */
+    activeWorkspaceId: z.number().int().nullable(),
     activeWorkspaceName: WorkspaceNameSchema,
+    /** Currently-shown special workspace on this monitor ("" when none). */
+    specialWorkspaceAddress: z.string().max(256),
+    specialWorkspaceType: z.enum(["normal", "special", ""]),
     specialWorkspaceName: z.string().max(256),
     disabled: z.boolean(),
     dpmsStatus: z.boolean(),
@@ -201,6 +250,13 @@ export const WindowMoveToWorkspaceArgsSchema = z
   })
   .strict();
 
+// Phase 4 actions (desktop controls, remote input, presenter mode) share the
+// same `{ action, args }` request shape as the Phase 3 actions.
+const Phase4RequestSchemas = Phase4ActionNames.map(
+  (name) =>
+    z.object({ action: z.literal(name), args: Phase4ArgSchemas[name] }).strict(),
+);
+
 export const DesktopActionRequestSchema = z.discriminatedUnion("action", [
   z.object({ action: z.literal("workspace.focus"), args: WorkspaceFocusArgsSchema }).strict(),
   z.object({ action: z.literal("window.focus"), args: WindowTargetArgsSchema }).strict(),
@@ -212,13 +268,20 @@ export const DesktopActionRequestSchema = z.discriminatedUnion("action", [
   z
     .object({ action: z.literal("window.toggleFullscreen"), args: WindowTargetArgsSchema })
     .strict(),
+  ...Phase4RequestSchemas,
 ]);
 export type DesktopActionRequest = z.infer<typeof DesktopActionRequestSchema>;
 
 export const DesktopActionResultSchema = z
   .object({
-    action: DesktopActionNameSchema,
+    action: z.union([DesktopActionNameSchema, Phase4ActionNameSchema]),
     dispatched: z.boolean(),
+    /** Phase 4 power actions: true when a second confirmation is required. */
+    confirmRequired: z.boolean().optional(),
+    /** Human-readable warning (e.g. connection will terminate). */
+    warning: z.string().max(512).optional(),
+    /** Phase 4 read/state payloads (validated by the receiving client). */
+    data: z.unknown().optional(),
   })
   .strict();
 export type DesktopActionResult = z.infer<typeof DesktopActionResultSchema>;

@@ -10,6 +10,7 @@ import {
   type PairingOverview,
   type PhoneDevice,
   type PhoneTlsInfo,
+  type PresenterTimer,
   type DevicePermission,
 } from "@hyprlink/protocol";
 import type { DaemonConfig } from "../config/schema.ts";
@@ -341,6 +342,10 @@ export class PhoneService {
 
   broadcastDesktopDelta(delta: DesktopDelta): void {
     this.#ws.broadcastDelta(delta);
+  }
+
+  broadcastPresenter(presenter: PresenterTimer): void {
+    this.#ws.broadcastPresenter(presenter);
   }
 
   #prune(): boolean {

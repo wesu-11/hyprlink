@@ -16,6 +16,10 @@ export function detectCapabilities(): DaemonCapabilities {
     localsend: true, // engine bridge, device/transfer events, approvals
     quickshellIpc: true, // local Unix-socket IPC server with pushed events
     input: false, // Phase 4, opt-in
+    displayNightLight: false, // capability-detected
+    externalMonitorBrightness: false, // capability-detected
+    scenesEnabled: false, // capability-detected
+    powerEnabled: false, // per-device permission, default off
     clipboard: true, // quick-share reads the clipboard safely
     screenshot: true, // quick-share shares configured screenshots
   };

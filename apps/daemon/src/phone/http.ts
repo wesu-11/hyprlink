@@ -14,6 +14,7 @@ import {
   SESSION_COOKIE_MAX_AGE_SECONDS,
   SESSION_COOKIE_NAME,
   DesktopActionNames,
+  Phase4ActionNames,
   PHONE_API_VERSION,
   type DesktopActionRequest,
   type DesktopActionResult,
@@ -48,7 +49,11 @@ export class ApiError extends Error {
   readonly code: string;
 
   constructor(status: number, code: string, message: string) {
-    super(message);
+    // PhoneApiErrorSchema bounds messages to 512 chars; validation errors for
+    // discriminated unions can be far longer. Truncate here so error
+    // rendering in #json() can never turn a 400 into a 500.
+    const bounded = message.length > 512 ? `${message.slice(0, 509)}...` : message;
+    super(bounded);
     this.name = "ApiError";
     this.status = status;
     this.code = code;
@@ -445,12 +450,33 @@ export class PhoneHttpServer {
       );
     }
     if (path === "/api/v1/capabilities" && method === "GET") {
+      // Advertise only actions this device may actually invoke; the daemon
+      // re-checks permissions server-side on every operation regardless.
+      const perms = new Set<string>(device.permissions);
+      const desktopActions: string[] = [];
+      if (perms.has("desktop.actions")) {
+        desktopActions.push(...DesktopActionNames);
+        desktopActions.push(
+          ...Phase4ActionNames.filter(
+            (a) =>
+              a.startsWith("audio.") ||
+              a.startsWith("display.") ||
+              a.startsWith("presenter."),
+          ),
+        );
+      }
+      if (perms.has("power")) desktopActions.push("power.action");
+      if (perms.has("input")) {
+        desktopActions.push(
+          ...Phase4ActionNames.filter((a) => a.startsWith("input.") && a !== "input.setEnabled" && a !== "input.emergencyDisable"),
+        );
+      }
       return this.#json(
         PhoneCapabilitiesSchema.parse({
           apiVersion: PHONE_API_VERSION,
           desktopState: true,
           websocket: true,
-          desktopActions: [...DesktopActionNames],
+          desktopActions,
           permissions: device.permissions,
         }),
         200,

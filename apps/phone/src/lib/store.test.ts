@@ -23,6 +23,8 @@ function snapshot(revision = 1): DesktopStateSnapshot {
     workspaces: [
       {
         id: 1,
+        address: "1",
+        type: "normal",
         name: "1",
         monitor: "eDP-1",
         windows: 1,
@@ -37,6 +39,8 @@ function snapshot(revision = 1): DesktopStateSnapshot {
       {
         address: "0xabc",
         workspaceId: 1,
+        workspaceAddress: "1",
+        workspaceType: "normal",
         workspaceName: "1",
         monitor: "0",
         class: "kitty",
@@ -138,6 +142,21 @@ describe("desktop store", () => {
         { ...base.windows[0]!, address: "0x1", focusHistoryId: 1 },
       ],
     });
-    expect(grouped.get(1)?.map((window) => window.address)).toEqual(["0x1", "0x2"]);
+    expect(grouped.get("1")?.map((window) => window.address)).toEqual(["0x1", "0x2"]);
+  });
+
+  test("special-workspace windows group by address (no numeric id)", () => {
+    const base = snapshot();
+    const specialWindow = {
+      ...base.windows[0]!,
+      address: "0xdef",
+      workspaceId: null,
+      workspaceAddress: "special:communication",
+      workspaceType: "special" as const,
+      workspaceName: "special:communication",
+    };
+    const grouped = windowsByWorkspace({ ...base, windows: [base.windows[0]!, specialWindow] });
+    expect(grouped.get("1")?.map((w) => w.address)).toEqual(["0xabc"]);
+    expect(grouped.get("special:communication")?.map((w) => w.address)).toEqual(["0xdef"]);
   });
 });

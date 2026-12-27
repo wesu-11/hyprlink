@@ -6,6 +6,7 @@ import {
   type DesktopDelta,
   type DesktopStateSnapshot,
   type PhoneWsServerMessage,
+  type PresenterTimer,
   type WsTicket,
 } from "@hyprlink/protocol";
 import type { Logger } from "../util/log.ts";
@@ -155,6 +156,14 @@ export class PhoneWsHub {
           this.#logger.warn("closing a phone WebSocket that fell too far behind");
           ws.close(4000, "resync required");
         }
+      }
+    }
+  }
+
+  broadcastPresenter(presenter: PresenterTimer): void {
+    for (const sockets of this.#clients.values()) {
+      for (const ws of sockets) {
+        this.#send(ws, { type: "presenter.changed", presenter });
       }
     }
   }

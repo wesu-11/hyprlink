@@ -420,12 +420,15 @@ impl ReceiveService {
             expires_at_epoch_ms,
         };
 
-        emit(
-            &self.inner.events,
-            EngineEvent::new("localsend.incoming.request", &offer),
-        );
-
+        // Approval-required offers are registered in `pending` before their
+        // event is published (below), so a consumer reacting to the event on
+        // another worker can always resolve the offer. The immediate-decision
+        // paths keep their existing request-then-resolved event ordering.
         if let Some(reason) = validation_error {
+            emit(
+                &self.inner.events,
+                EngineEvent::new("localsend.incoming.request", &offer),
+            );
             let _ = decision_tx.send(PrepareUploadDecisionV2::Decline);
             self.mark_resolved(&session_id, "declined", &reason);
             return;
@@ -434,6 +437,10 @@ impl ReceiveService {
         // Only an explicitly paired, TLS-verified peer may be auto-accepted,
         // and only in service mode: the harness asks for every offer.
         if self.inner.mode == ApprovalMode::Service && settings.auto_accept_paired && paired {
+            emit(
+                &self.inner.events,
+                EngineEvent::new("localsend.incoming.request", &offer),
+            );
             let accepted: HashSet<String> = files.keys().cloned().collect();
             if decision_tx
                 .send(PrepareUploadDecisionV2::Accept(accepted.clone()))
@@ -450,21 +457,34 @@ impl ReceiveService {
         if self.inner.mode == ApprovalMode::Service
             && self.inner.clients.load(Ordering::SeqCst) == 0
         {
+            emit(
+                &self.inner.events,
+                EngineEvent::new("localsend.incoming.request", &offer),
+            );
             let _ = decision_tx.send(PrepareUploadDecisionV2::Decline);
             self.mark_resolved(&session_id, "declined", "approval controller unavailable");
             return;
         }
 
+        // Register before publishing: the serialized event is built first so
+        // the lock is held only for the insert and the broadcast send. A
+        // consumer that observes the event can therefore always find the
+        // offer in `pending` (or already resolved), never UnknownRequest.
         let deadline = Instant::now() + settings.offer_timeout;
-        self.inner.pending.lock().unwrap().insert(
-            session_id,
-            PendingOffer {
-                offer,
-                files,
-                decision_tx,
-                deadline,
-            },
-        );
+        let event = EngineEvent::new("localsend.incoming.request", &offer);
+        {
+            let mut pending = self.inner.pending.lock().unwrap();
+            pending.insert(
+                session_id,
+                PendingOffer {
+                    offer,
+                    files,
+                    decision_tx,
+                    deadline,
+                },
+            );
+            emit(&self.inner.events, event);
+        }
     }
 
     /// Applies the first decision for an offer. Later decisions report

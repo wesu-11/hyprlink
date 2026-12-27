@@ -40,6 +40,20 @@ function formatElapsed(ms: number): string {
   return `${m}:${s.toString().padStart(2, "0")}`;
 }
 
+function Slider({ label, value, disabled, onSet }: { label: string; value: number | null; disabled?: boolean; onSet: (v: number) => void }) {
+  const [live, setLive] = useState<number | null>(null);
+  useEffect(() => setLive(value), [value]);
+  const commit = () => { if (live !== null && live !== value) onSet(live); };
+  return (
+    <label className="slider">
+      <span>{label}<b>{live === null ? "–" : `${live}%`}</b></span>
+      <input type="range" min={0} max={100} value={live ?? 0} disabled={disabled || value === null}
+        style={{ "--v": `${live ?? 0}%` } as React.CSSProperties}
+        onChange={(e) => setLive(Number(e.target.value))} onPointerUp={commit} onKeyUp={commit} />
+    </label>
+  );
+}
+
 export function ControlView({ api, capabilities, presenter, canAct, canPower }: ControlViewProps) {
   const [volume, setVolume] = useState<number | null>(null);
   const [sinks, setSinks] = useState<SinkView[]>([]);
@@ -114,8 +128,7 @@ export function ControlView({ api, capabilities, presenter, canAct, canPower }: 
     <div className="stack-lg">
       <header>
         <h1>Control</h1>
-        <p className="hint">Audio, display, power and presenter — executed by the desktop daemon.</p>
-      </header>
+              </header>
       {message !== null ? (
         <div className="banner error-banner" role="alert">
           {message}
@@ -131,26 +144,10 @@ export function ControlView({ api, capabilities, presenter, canAct, canPower }: 
         <>
           <section className="card stack-sm" aria-label="Audio">
             <h2 className="card-title">Audio</h2>
-            <div className="row">
-              <span>Volume: {volume === null ? "unknown" : `${volume}%`}</span>
-              <button type="button" className="button small" disabled={!advertised.has("audio.setVolume")} onClick={() => void run({ action: "audio.setVolume", args: { value: Math.max(0, (volume ?? 0) - 5) } }).then(() => void refresh())}>
-                −5%
-              </button>
-              <button type="button" className="button small" disabled={!advertised.has("audio.setVolume")} onClick={() => void run({ action: "audio.setVolume", args: { value: Math.min(100, (volume ?? 0) + 5) } }).then(() => void refresh())}>
-                +5%
-              </button>
-            </div>
-            <div className="row">
-              <span>Microphone: {micMuted === null ? "unknown" : micMuted ? "muted" : "live"}</span>
-              <button
-                type="button"
-                className="button small"
-                disabled={!advertised.has("audio.setMicrophoneMuted")}
-                onClick={() => void run({ action: "audio.setMicrophoneMuted", args: { muted: !(micMuted ?? false) } }).then(() => void refresh())}
-              >
-                {micMuted ? "Unmute" : "Mute"}
-              </button>
-            </div>
+            <Slider label="Volume" value={volume} disabled={!advertised.has("audio.setVolume")} onSet={(value) => void run({ action: "audio.setVolume", args: { value } }).then(() => void refresh())} />
+            <button type="button" className={micMuted ? "toggle" : "toggle on"} disabled={!advertised.has("audio.setMicrophoneMuted")} onClick={() => void run({ action: "audio.setMicrophoneMuted", args: { muted: !(micMuted ?? false) } }).then(() => void refresh())}>
+              Microphone<span>{micMuted === null ? "Unknown" : micMuted ? "Muted" : "Live"}</span>
+            </button>
             {sinks.length > 1 ? (
               <div className="stack-tight">
                 {sinks.map((sink) => (
@@ -172,15 +169,7 @@ export function ControlView({ api, capabilities, presenter, canAct, canPower }: 
 
           <section className="card stack-sm" aria-label="Display">
             <h2 className="card-title">Display</h2>
-            <div className="row">
-              <span>Brightness: {display?.builtinBrightness == null ? "unavailable" : `${display.builtinBrightness}%`}</span>
-              <button type="button" className="button small" disabled={display?.builtinBrightness == null} onClick={() => void run({ action: "display.setBrightness", args: { level: Math.max(0, (display?.builtinBrightness ?? 0) - 10) } }).then(() => void refresh())}>
-                −10%
-              </button>
-              <button type="button" className="button small" disabled={display?.builtinBrightness == null} onClick={() => void run({ action: "display.setBrightness", args: { level: Math.min(100, (display?.builtinBrightness ?? 0) + 10) } }).then(() => void refresh())}>
-                +10%
-              </button>
-            </div>
+            <Slider label="Brightness" value={display?.builtinBrightness ?? null} onSet={(level) => void run({ action: "display.setBrightness", args: { level } }).then(() => void refresh())} />
             {(display?.externalMonitors ?? []).map((monitor) =>
               monitor.supportsDdc ? (
                 <div key={monitor.id} className="row">
@@ -200,36 +189,21 @@ export function ControlView({ api, capabilities, presenter, canAct, canPower }: 
                 </p>
               ),
             )}
-            <div className="row">
-              <span>Night light: {display?.nightLight.enabled ? "on" : "off"}</span>
-              <button
-                type="button"
-                className="button small"
-                onClick={() => void run({ action: "display.setNightLight", args: { enabled: !(display?.nightLight.enabled ?? false) } }).then(() => void refresh())}
-              >
-                {display?.nightLight.enabled ? "Turn off" : "Turn on"}
-              </button>
-            </div>
-            <p className="hint">Night light needs hyprsunset on the desktop; if it is missing the daemon will say so.</p>
+            <button type="button" className={display?.nightLight.enabled ? "toggle on" : "toggle"} onClick={() => void run({ action: "display.setNightLight", args: { enabled: !(display?.nightLight.enabled ?? false) } }).then(() => void refresh())}>
+              Night light<span>{display?.nightLight.enabled ? "On" : "Off"}</span>
+            </button>
           </section>
         </>
       )}
 
       <section className="card stack-sm" aria-label="Presenter">
         <h2 className="card-title">Presenter</h2>
-        <p>
-          {formatElapsed(elapsedMs)} · {presenter?.state ?? "—"}
-        </p>
-        <div className="row">
-          <button type="button" className="button small" disabled={!canAct} onClick={() => void run({ action: "presenter.start", args: {} })}>
-            Start
+        <p className="timer">{formatElapsed(elapsedMs)}</p>
+        <div className="pair">
+          <button type="button" className="key accent" disabled={!canAct} onClick={() => void run({ action: presenter?.state === "running" ? "presenter.pause" : "presenter.start", args: {} })}>
+            {presenter?.state === "running" ? "Pause" : "Start"}
           </button>
-          <button type="button" className="button small" disabled={!canAct} onClick={() => void run({ action: "presenter.pause", args: {} })}>
-            Pause
-          </button>
-          <button type="button" className="button small ghost" disabled={!canAct} onClick={() => void run({ action: "presenter.reset", args: {} })}>
-            Reset
-          </button>
+          <button type="button" className="key" disabled={!canAct} onClick={() => void run({ action: "presenter.reset", args: {} })}>Reset</button>
         </div>
       </section>
 
@@ -239,22 +213,12 @@ export function ControlView({ api, capabilities, presenter, canAct, canPower }: 
           <p className="hint">Power actions require the separate “power” permission for this phone.</p>
         ) : (
           <>
-            <p className="hint">Restart and shutdown terminate the connection and need a second tap to confirm.</p>
-            <div className="row">
-              <button type="button" className="button small" onClick={() => void powerClicked("lock")}>
-                Lock
-              </button>
-              <button type="button" className="button small" onClick={() => void powerClicked("suspend")}>
-                Suspend
-              </button>
-            </div>
-            <div className="row">
-              <button type="button" className="button small" onClick={() => void powerClicked("restart")}>
-                {pendingPower === "restart" ? "Confirm restart" : "Restart"}
-              </button>
-              <button type="button" className="button small" onClick={() => void powerClicked("shutdown")}>
-                {pendingPower === "shutdown" ? "Confirm shutdown" : "Shutdown"}
-              </button>
+            <div className="pair">
+              {(["lock", "suspend", "restart", "shutdown"] as const).map((a) => (
+                <button key={a} type="button" className={pendingPower === a ? "key danger" : "key"} onClick={() => void powerClicked(a)}>
+                  {pendingPower === a ? `Confirm ${a}` : a[0]!.toUpperCase() + a.slice(1)}
+                </button>
+              ))}
             </div>
           </>
         )}

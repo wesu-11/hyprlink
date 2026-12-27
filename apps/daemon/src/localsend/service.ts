@@ -22,6 +22,7 @@ import { RequestError } from "../ipc/errors.ts";
 import { canonicalJson } from "../util/canonical.ts";
 import type { DaemonConfig } from "../config/schema.ts";
 import type { Logger } from "../util/log.ts";
+import { backoffDelay } from "../util/backoff.ts";
 import { LocalSendState, parseEngineEvent } from "./state.ts";
 
 /** How many client request ids are remembered for engine idempotency. */
@@ -79,6 +80,8 @@ export class LocalSendService {
   #unsubscribeConnection: (() => void) | undefined;
   #started = false;
   #stopping = false;
+  /** Invalidates an in-flight resync loop on disconnect/stop/reconnect. */
+  #resyncGeneration = 0;
 
   constructor(options: LocalSendServiceOptions) {
     this.#client = options.client;
@@ -101,6 +104,7 @@ export class LocalSendService {
   start(): void {
     if (this.#started) return;
     this.#started = true;
+    this.#stopping = false;
     this.#unsubscribeEvent = this.#client.onEvent((event) => this.#handleEvent(event));
     this.#unsubscribeConnection = this.#client.onConnectionChange((health) =>
       this.#handleConnection(health),
@@ -110,6 +114,7 @@ export class LocalSendService {
 
   stop(): void {
     this.#stopping = true;
+    this.#resyncGeneration += 1;
     this.#unsubscribeEvent?.();
     this.#unsubscribeConnection?.();
     this.#unsubscribeEvent = undefined;
@@ -125,33 +130,67 @@ export class LocalSendService {
       this.#publishStatus();
       void this.#resync();
     } else {
+      // Invalidate any in-flight resync loop before clearing volatile state,
+      // so it can neither apply a stale snapshot nor keep requesting.
+      this.#resyncGeneration += 1;
       this.#state.markEngineDisconnected(health);
       this.#publishStatus();
       this.#onEvent(DaemonEvents.StateSnapshot, this.#state.snapshot());
     }
   }
 
-  /** Pushes daemon settings and share roots, then re-reads the snapshot. */
+  /**
+   * Pushes daemon settings and share roots, then re-reads the snapshot.
+   *
+   * Retried with backoff while the link stays connected. A one-shot failure
+   * (a request timing out under load, a transiently invalid snapshot) must
+   * not strand clients without a connected snapshot until the next reconnect:
+   * the health channel only reports state *changes*, so a link that stays
+   * connected would never trigger another resync. The loop stops as soon as
+   * the generation changes (disconnect/stop) or the link drops.
+   */
   async #resync(): Promise<void> {
-    try {
-      await this.applySettings();
-      // Probe saved paired channels so a paired device is rediscovered after
-      // an engine or daemon restart without waiting for its announcement.
-      await this.#client.request(EngineMethods.RefreshDiscovery);
-      const raw = await this.#client.request(EngineMethods.Snapshot);
-      const parsed = LocalSendEngineSnapshotSchema.safeParse(raw);
-      if (!parsed.success) {
-        this.#logger.error("engine snapshot failed validation", {
-          issues: parsed.error.issues.map((issue) => issue.message).join("; "),
-        });
+    const generation = ++this.#resyncGeneration;
+    const stale = (): boolean =>
+      this.#stopping ||
+      generation !== this.#resyncGeneration ||
+      this.#client.health.state !== "connected";
+    let attempt = 0;
+    while (!stale()) {
+      attempt += 1;
+      try {
+        await this.applySettings();
+        if (stale()) return;
+        // Probe saved paired channels so a paired device is rediscovered after
+        // an engine or daemon restart without waiting for its announcement.
+        await this.#client.request(EngineMethods.RefreshDiscovery);
+        if (stale()) return;
+        const raw = await this.#client.request(EngineMethods.Snapshot);
+        // No await between this check and applying the snapshot, so a
+        // disconnect cannot interleave and leave stale state behind.
+        if (stale()) return;
+        const parsed = LocalSendEngineSnapshotSchema.safeParse(raw);
+        if (!parsed.success) {
+          throw new Error(
+            `engine snapshot failed validation: ${parsed.error.issues
+              .map((issue) => issue.message)
+              .join("; ")}`,
+          );
+        }
+        this.#state.applySnapshot(parsed.data);
+        this.#onEvent(DaemonEvents.StateSnapshot, this.#state.snapshot());
+        this.#publishStatus();
         return;
+      } catch (error) {
+        if (stale()) return;
+        const delayMs = backoffDelay(attempt);
+        this.#logger.warn("engine resync failed; will retry while connected", {
+          attempt,
+          delayMs,
+          error: messageOf(error),
+        });
+        await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
       }
-      this.#state.applySnapshot(parsed.data);
-      this.#onEvent(DaemonEvents.StateSnapshot, this.#state.snapshot());
-      this.#publishStatus();
-    } catch (error) {
-      // The engine may have dropped again; its reconnect will retry.
-      this.#logger.warn("engine resync failed", { error: messageOf(error) });
     }
   }
 

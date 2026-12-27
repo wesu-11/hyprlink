@@ -15,6 +15,11 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.5
+      # The engine-bridge integration test builds and runs the real Rust
+      # engine from the Bun job. Provision Cargo explicitly so its gating
+      # (`Bun.which("cargo")`) is intentional and versioned, not dependent
+      # on whatever toolchain the runner image happens to ship.
+      - uses: dtolnay/rust-toolchain@stable
       - name: Install dependencies
         run: bun install --frozen-lockfile
       - name: Verify pinned LocalSend revision

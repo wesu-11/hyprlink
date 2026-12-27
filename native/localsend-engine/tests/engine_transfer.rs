@@ -353,6 +353,64 @@ async fn declined_offers_fail_the_sender_and_expiry_declines() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn offer_is_resolvable_as_soon_as_its_event_is_observed() {
+    // Regression: `localsend.incoming.request` used to be published before the
+    // offer was inserted into `pending`, so a consumer reacting on another
+    // Tokio worker (under parallel test load) could call `resolve_incoming`
+    // and receive `UnknownRequest`. No sleep or yield between observing the
+    // event and resolving: the offer must already be registered.
+    let receiver = start_engine("receiver", Duration::from_secs(10)).await;
+    let sender = start_engine("sender", Duration::from_secs(10)).await;
+    let mut receiver_events = receiver.handle.subscribe();
+
+    discover_and_pair(&sender, &receiver).await;
+    let source_dir = tempfile::tempdir().unwrap();
+    let source = source_dir.path().join("immediately-resolvable.txt");
+    std::fs::write(&source, b"data").unwrap();
+
+    let transfer_id = sender
+        .handle
+        .send_files(
+            SendTargetParams {
+                require_paired: false,
+                fingerprint: Some(receiver.fingerprint()),
+                host: None,
+                port: None,
+            },
+            vec![source],
+        )
+        .await
+        .expect("send starts");
+
+    let data = next_event(
+        &mut receiver_events,
+        "localsend.incoming.request",
+        EVENT_TIMEOUT,
+    )
+    .await;
+    let offer: IncomingOffer = serde_json::from_value(data).expect("offer shape");
+    let pending_ids: Vec<String> = receiver
+        .handle
+        .pending_offers()
+        .iter()
+        .map(|pending| pending.request_id.clone())
+        .collect();
+    assert_eq!(
+        pending_ids,
+        vec![offer.request_id.clone()],
+        "offer must be registered before its event is published"
+    );
+    let outcome = receiver
+        .handle
+        .resolve_incoming(&offer.request_id, IncomingDecision::Decline);
+    assert_eq!(outcome, ResolveOutcome::Declined);
+    wait_for_transfer_state(&sender.handle, &transfer_id, &["failed"], EVENT_TIMEOUT).await;
+
+    sender.handle.shutdown().await.unwrap();
+    receiver.handle.shutdown().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_second_simultaneous_sender_is_answered_with_409() {
     let receiver = start_engine("receiver", Duration::from_secs(10)).await;
     let first = start_engine("first", Duration::from_secs(10)).await;
